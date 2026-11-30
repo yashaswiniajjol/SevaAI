@@ -83,16 +83,28 @@ def _scheme_chunk_definitions(scheme: Scheme):
 
 
 def _rebuild_scheme_chunks(db: Session, scheme: Scheme) -> None:
-    db.query(SchemeChunk).filter(SchemeChunk.scheme_id == scheme.id).delete()
+    db.query(SchemeChunk).filter(
+        SchemeChunk.scheme_id == scheme.id
+    ).delete()
+
     for section, text_content in _scheme_chunk_definitions(scheme):
+
         chunk = SchemeChunk(
             scheme_id=scheme.id,
             section=section,
             content=text_content,
             source_url=scheme.official_source_url,
             verification_status=scheme.verification_status or "pending",
-            embedding=rag_pipeline.compute_embedding(text_content)
+
+            # Save embeddings only when SentenceTransformer is enabled.
+            # In fallback mode, retrieval calculates embeddings in memory.
+            embedding=(
+                rag_pipeline.compute_embedding(text_content)
+                if rag_pipeline.model is not None
+                else None
+            )
         )
+
         db.add(chunk)
 
 
