@@ -96,6 +96,7 @@ class IntentRecognizer:
 
     # Eligibility enquiry patterns
     ELIGIBILITY_PATTERNS = [
+        r'\b(?:income\s+(?:limit|threshold)|subsidy\s+(?:eligibility|criteria|limit))\b',
         r'\bhow\s+can\s+i\s+(?:know|check|find\s+out)\s+(?:if\s+)?i\s+am\s+eligible\b',
         r'\bhow\s+do\s+i\s+know\s+(?:if\s+)?i\s+(?:am\s+)?eligible\b',
         r'\bhow\s+do\s+i\s+know\s+(?:if\s+)?i\s+qualify\b',
@@ -202,6 +203,14 @@ class IntentRecognizer:
         r'^(ನಾನು\s*(ಒಬ್ಬ\s*)?ವಿದ್ಯಾರ್ಥಿ|ವಿದ್ಯಾರ್ಥಿ)[\s!.,?]*$',
         r'^(मैं\s*(एक\s*)?छात्र\s*हूँ|मैं\s*छात्र\s*हूँ|छात्र|विद्यार्थी)[\s!.,?]*$',
         r'^(நான்\s*(ஒரு\s*)?மாணவன்|நான்\s*மாணவர்|மாணவர்)[\s!.,?]*$'
+    ]
+
+    STUDENT_ASSISTANCE_PATTERNS = [
+        r'\b(?:i am|i\'m)\s+(?:a\s+)?student\b.*\b(?:scheme|scholarship|financial assistance|financial aid|education funding|apply)\b',
+        r'\b(?:i am|i\'m)\s+studying\s+(?:in|at)\s+(?:college|school|university)\b.*\b(?:scheme|scholarship|financial assistance|financial aid|available)\b',
+        r'\b(?:help|assist)\s+me\s+(?:to\s+)?find\b.*\b(?:scholarship|financial assistance|financial aid|education funding)\b',
+        r'\bfinancial assistance\b.*\b(?:education|stud(?:y|ies))\b',
+        r'\b(?:education|stud(?:y|ies))\b.*\bfinancial assistance\b',
     ]
 
     SCHOLARSHIP_PATTERNS = [
@@ -443,6 +452,16 @@ class IntentRecognizer:
             return "EXPLAIN_SIMPLY", 0.94, {"explicit_schemes": explicit_schemes}
 
         # 4g. Conversational Introductions & Personas (only when NOT explicitly asking for scheme list/alternatives)
+        if any(
+            re.search(pattern, clean_text, re.IGNORECASE)
+            or re.search(pattern, text, re.IGNORECASE)
+            for pattern in self.STUDENT_ASSISTANCE_PATTERNS
+        ):
+            return "STUDENT_INTRO", 0.95, {
+                "explicit_schemes": explicit_schemes,
+                "student_assistance": True,
+            }
+
         for pattern in self.STUDENT_INTRO_PATTERNS:
             if re.match(pattern, clean_text, re.IGNORECASE) or re.match(pattern, text, re.IGNORECASE):
                 return "STUDENT_INTRO", 0.95, {}

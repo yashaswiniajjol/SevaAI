@@ -43,7 +43,7 @@ class ConversationalTemplates:
                 "For example, you can mention your occupation (like farmer or student) or the scheme you are interested in."
             ),
             "student_intro": "That's great! Are you looking for a scholarship, an education loan, or financial assistance for your studies?",
-            "student_ask_state": "Sure! I can help you explore available scholarship schemes. Which state are you studying in?",
+            "student_ask_state": "Which state are you studying in? I’ll look for verified education-related assistance available there.",
             "checking_state_schemes": "Let me check the verified government information available for {state} students.",
             "farmer_intro": "Certainly! There are government schemes that may support farmers. Which state do you or your father live in? (e.g. Karnataka, Tamil Nadu, Uttar Pradesh)",
             "women_intro": "Certainly! There are government welfare schemes available for women in Karnataka, such as the Gruha Lakshmi Scheme. Would you like to know more about it?",
@@ -109,7 +109,7 @@ class ConversationalTemplates:
                 "ಉದಾಹರಣೆಗೆ: ನೀವು ರೈತರೇ, ವಿದ್ಯಾರ್ಥಿಯೇ ಅಥವಾ ಯಾವ ಯೋಜನೆಯ ಮಾಹಿತಿ ಬೇಕು ಎಂದು ತಿಳಿಸಿ."
             ),
             "student_intro": "ಉತ್ತಮ! ನೀವು ವಿದ್ಯಾರ್ಥಿವೇತನ (Scholarship), ಉನ್ನತ ಶಿಕ್ಷಣ ಸಾಲ ಅಥವಾ ನಿಮ್ಮ ವ್ಯಾಸಂಗಕ್ಕೆ ಆರ್ಥಿಕ ನೆರವನ್ನು ಹುಡುಕುತ್ತಿದ್ದೀರಾ?",
-            "student_ask_state": "ಖಂಡಿತ! ಲಭ್ಯವಿರುವ ವಿದ್ಯಾರ್ಥಿವೇತನ ಯೋಜನೆಗಳನ್ನು ತಿಳಿಸಲು ನಾನು ಸಹಾಯ ಮಾಡುತ್ತೇನೆ. ನೀವು ಯಾವ ರಾಜ್ಯದಲ್ಲಿ ವ್ಯಾಸಂಗ ಮಾಡುತ್ತಿದ್ದೀರಿ?",
+            "student_ask_state": "ನೀವು ಯಾವ ರಾಜ್ಯದಲ್ಲಿ ವ್ಯಾಸಂಗ ಮಾಡುತ್ತಿದ್ದೀರಿ? ಅಲ್ಲಿ ಲಭ್ಯವಿರುವ ಪರಿಶೀಲಿತ ಶಿಕ್ಷಣ ಸಹಾಯವನ್ನು ಹುಡುಕುತ್ತೇನೆ.",
             "checking_state_schemes": "{state} ವಿದ್ಯಾರ್ಥಿಗಳಿಗೆ ಲಭ್ಯವಿರುವ ಪರಿಶೀಲಿಸಿದ ಸರ್ಕಾರಿ ಮಾಹಿತಿಯನ್ನು ಪರಿಶೀಲಿಸುತ್ತಿದ್ದೇನೆ.",
             "farmer_intro": "ಖಂಡಿತವಾಗಿಯೂ! ರೈತರಿಗೆ ನೆರವು ನೀಡುವ ಹಲವು ಸರ್ಕಾರಿ ಯೋಜನೆಗಳಿವೆ. ನೀವು ಅಥವಾ ನಿಮ್ಮ ಕುಟುಂಬ ಯಾವ ರಾಜ್ಯದಲ್ಲಿ ವಾಸಿಸುತ್ತಿದ್ದೀರಿ? (ಉದಾ: ಕರ್ನಾಟಕ, ತಮಿಳುನಾಡು)",
             "women_intro": "ಖಂಡಿತವಾಗಿಯೂ! ಕರ್ನಾಟಕದ ಮಹಿಳೆಯರಿಗೆ ಲಭ್ಯವಿರುವ ಕೆಲವು ಯೋಜನೆಗಳಿವೆ. ಉದಾಹರಣೆಗೆ ಗೃಹಲಕ್ಷ್ಮಿ ಯೋಜನೆ. ಇದರ ಬಗ್ಗೆ ತಿಳಿದುಕೊಳ್ಳಲು ಇಷ್ಟವಿದೆಯೇ?",
@@ -176,7 +176,7 @@ class ConversationalTemplates:
                 "जैसे कि आपका व्यवसाय क्या है (किसान, छात्र) या आप किस योजना के बारे में जानना चाहते हैं?"
             ),
             "student_intro": "बहुत बढ़िया! क्या आप छात्रवृत्ति (Scholarship), शिक्षा ऋण (Education Loan), या अपनी पढ़ाई के लिए वित्तीय सहायता तलाश रहे हैं?",
-            "student_ask_state": "ज़रूर! मैं उपलब्ध छात्रवृत्ति योजनाओं को खोजने में आपकी मदद कर सकता हूँ। आप किस राज्य में पढ़ाई कर रहे हैं?",
+            "student_ask_state": "आप किस राज्य में पढ़ाई कर रहे हैं? मैं वहाँ उपलब्ध सत्यापित शिक्षा-संबंधी सहायता खोजूँगा।",
             "checking_state_schemes": "{state} के छात्रों के लिए उपलब्ध सत्यापित सरकारी जानकारी की जाँच कर रहा हूँ।",
             "farmer_intro": "अवश्य! किसानों के लिए सरकार की कई कल्याणकारी योजनाएं हैं। आप या आपका परिवार किस राज्य में रहते हैं? (उदा. कर्नाटक, उत्तर प्रदेश, बिहार, मध्य प्रदेश)",
             "women_intro": "अवश्य! कर्नाटक में महिलाओं के लिए कई सरकारी योजनाएं उपलब्ध हैं, जैसे गृहलक्ष्मी योजना। क्या आप इसके बारे में जानना चाहती हैं?",
@@ -242,7 +242,7 @@ class ConversationalTemplates:
                 "உதாரணமாக: நீங்கள் விவசாயியா, மாணவரா அல்லது எந்த திட்டம் வேண்டும் என்று கூறவும்."
             ),
             "student_intro": "மிக்க மகிழ்ச்சி! நீங்கள் கல்வி உதவித்தொகை (Scholarship), கல்விக்கடன் அல்லது உங்கள் படிப்புக்கான நிதி உதவியைத் தேடுகிறீர்களா?",
-            "student_ask_state": "நிச்சயமாக! கிடைக்கக்கூடிய கல்வி உதவித்தொகை திட்டங்களை அறிய நான் உதவுகிறேன். நீங்கள் எந்த மாநிலத்தில் படிக்கிறீர்கள்?",
+            "student_ask_state": "நீங்கள் எந்த மாநிலத்தில் படிக்கிறீர்கள்? அங்கு கிடைக்கும் சரிபார்க்கப்பட்ட கல்வி உதவிகளைத் தேடுகிறேன்.",
             "checking_state_schemes": "{state} மாணவர்களுக்கு கிடைக்கக்கூடிய சரிபார்க்கப்பட்ட அரசுத் தகவல்களைச் சரிபார்க்கிறேன்.",
             "farmer_intro": "நிச்சயமாக! விவசாயிகளுக்கு ஆதரவளிக்கும் அரசுத் திட்டங்கள் பல உள்ளன. நீங்கள் அல்லது உங்கள் குடும்பம் எந்த மாநிலத்தில் வசிக்கிறீர்கள்?",
             "women_intro": "நிச்சயமாக! கர்நாடகாவில் பெண்களுக்கு கிடைக்கும் திட்டங்கள் உள்ளன, உதாரணமாக கிருஹலக்ஷ்மி திட்டம். இதைப் பற்றி தெரிந்து கொள்ள விரும்புகிறீர்களா?",

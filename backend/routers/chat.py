@@ -1,11 +1,14 @@
+import logging
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 from datetime import datetime
 from sqlalchemy.orm import Session
 
 from database.database import get_db
-from database.models import Scheme, CivicCenter
+from database.models import Scheme, SchemeChunk, CivicCenter
 from pipeline.document_utils import DOCUMENT_FOLLOWUP_TEXT, normalize_document_names
 from pipeline.pii_scrubber import pii_scrubber
 from pipeline.translator import translator
@@ -19,6 +22,9 @@ from pipeline.conversation_manager import conversation_manager
 from services.text_to_speech import tts_service
 from services.location_service import location_service
 from services.session_identity import session_client_id
+
+logger = logging.getLogger(__name__)
+CHAT_RETRIEVAL_THRESHOLD = 0.60
 
 router = APIRouter(prefix="/api/chat", tags=["Chat"])
 
@@ -69,6 +75,368 @@ def _format_source_verified_at(value: Any) -> str:
     if isinstance(value, str) and value.strip().lower() not in {"", "verified", "n/a"}:
         return value.strip()
     return "N/A"
+
+
+def _log_retrieval_result(rag_result: Dict[str, Any], threshold: float) -> None:
+    chunks = rag_result.get("chunks") or []
+    chunk_ids = [chunk.get("chunk_id") for chunk in chunks if chunk.get("chunk_id") is not None]
+    scheme_ids = sorted({
+        chunk.get("scheme_id")
+        for chunk in chunks
+        if chunk.get("scheme_id") is not None
+    })
+    logger.info(
+        "Chat retrieval mode=%s threshold=%.2f top_score=%.3f "
+        "chunk_ids=%s scheme_ids=%s abstained=%s",
+        "sentence_transformer" if rag_pipeline.model is not None else "fallback",
+        threshold,
+        float(rag_result.get("top_similarity") or 0.0),
+        chunk_ids,
+        scheme_ids,
+        not bool(rag_result.get("is_sufficient") and chunks),
+    )
+
+
+def _sanitize_state_specific_chunk(
+    chunk: Dict[str, Any],
+    state: Optional[str],
+) -> Dict[str, Any]:
+    if isinstance(state, str) and state.strip().casefold() == "karnataka":
+        return chunk
+    sanitized = dict(chunk)
+    for field in ("content", "application_steps"):
+        value = sanitized.get(field)
+        if isinstance(value, str) and "ssp karnataka" in value.casefold():
+            sanitized[field] = re.sub(
+                r"\s+or\s+State\s+Portal\s*\(e\.g\.\s*SSP\s+Karnataka\s*/\s*SSP\s+Post-Matric\)",
+                "",
+                value,
+                flags=re.IGNORECASE,
+            )
+    return sanitized
+
+
+def _chunk_has_karnataka_portal_guidance(chunk: Dict[str, Any]) -> bool:
+    return any(
+        isinstance(chunk.get(field), str)
+        and "ssp karnataka" in chunk[field].casefold()
+        for field in ("content", "application_steps")
+    )
+
+
+def _student_context_is_related(
+    query: str,
+    intent: str,
+    pending_flow: Optional[str],
+    explicit_schemes: List[str],
+    current_profile: Dict[str, Any],
+) -> bool:
+    if intent == "GENERAL_CHAT":
+        return False
+    mentions_student_assistance = bool(re.search(
+        r"\b(?:student|scholarships?|fellowships?|stipends?|education|college|"
+        r"university|school|loan|financial assistance|financial aid|subsidy)\b"
+        r"|vidya\s+lakshmi",
+        query,
+        re.IGNORECASE,
+    ))
+    if intent == "FOLLOW_UP_RESPONSE":
+        if any(
+            re.search(pattern, query, re.IGNORECASE)
+            for pattern in intent_recognizer.UNSUPPORTED_PATTERNS
+        ):
+            return False
+        if explicit_schemes and not mentions_student_assistance:
+            return False
+        state = current_profile.get("state")
+        if (
+            pending_flow == "STUDENT_AWAITING_STATE"
+            and isinstance(state, str)
+            and state.strip()
+            and state.casefold() in query.casefold()
+        ):
+            return True
+        return bool(
+            pending_flow in {"STUDENT_AWAITING_STATE", "STUDENT_AWAITING_GOAL"}
+            and re.fullmatch(
+                r"(?:yes|yeah|sure|ok|okay|tell me more|more details|continue|go ahead)"
+                r"[\s!.,?]*",
+                query,
+                re.IGNORECASE,
+            )
+        )
+    if intent in {"STUDENT_INTRO", "SCHOLARSHIP_ENQUIRY"}:
+        return True
+    if mentions_student_assistance:
+        return True
+    if explicit_schemes:
+        return False
+    return (
+        pending_flow in {"STUDENT_AWAITING_STATE", "STUDENT_AWAITING_GOAL"}
+        and intent in {
+            "APPLICATION_PROCESS",
+            "DOCUMENT_ENQUIRY",
+            "ELIGIBILITY_ENQUIRY",
+            "BENEFITS_ENQUIRY",
+        }
+    )
+
+
+def _resolve_followup_schemes(
+    query: str,
+    db: Session,
+) -> Tuple[List[Scheme], bool, Optional[str]]:
+    explicit_schemes = intent_recognizer.detect_explicit_schemes(query)
+    lower_query = query.casefold()
+    reference_type = None
+    if re.search(r"\binterest\s+subsid(?:y|ies)\b", lower_query):
+        reference_type = "interest_subsidy"
+    elif re.search(r"\bincome\b.{0,30}\bsubsid(?:y|ies)\b", lower_query):
+        reference_type = "income_subsidy"
+    elif re.search(r"\bsubsid(?:y|ies)\b", lower_query):
+        reference_type = "subsidy"
+    elif re.search(r"\bscholarships?\b", lower_query):
+        reference_type = "scholarship"
+    elif re.search(r"\b(?:education\s+)?loans?\b", lower_query):
+        reference_type = "loan"
+
+    if not explicit_schemes and reference_type is None:
+        return [], False, None
+
+    schemes = db.query(Scheme).filter(
+        Scheme.active_status.is_(True),
+        Scheme.verification_status == "approved",
+    ).all()
+    chunk_term = {
+        "subsidy": "subsid",
+        "interest_subsidy": "subsid",
+        "income_subsidy": "subsid",
+        "scholarship": "scholarship",
+        "loan": "loan",
+    }.get(reference_type)
+    chunks = (
+        db.query(SchemeChunk).filter(
+            SchemeChunk.verification_status == "approved",
+            SchemeChunk.content.ilike(f"%{chunk_term}%"),
+        ).all()
+        if chunk_term
+        else []
+    )
+    chunks_by_scheme: Dict[int, List[str]] = {}
+    for chunk in chunks:
+        chunks_by_scheme.setdefault(chunk.scheme_id, []).append(chunk.content or "")
+
+    matches = []
+    for scheme in schemes:
+        if explicit_schemes and any(
+            canonical.casefold() in (scheme.name or "").casefold()
+            for canonical in explicit_schemes
+        ):
+            matches.append(scheme)
+            continue
+        if explicit_schemes:
+            continue
+
+        source_text = " ".join([
+            scheme.name or "",
+            scheme.description or "",
+            scheme.target_beneficiaries or "",
+            scheme.eligibility or "",
+            scheme.benefits or "",
+            *chunks_by_scheme.get(scheme.id, []),
+        ]).casefold()
+        if reference_type == "subsidy":
+            matches_reference = "subsid" in source_text
+        elif reference_type == "interest_subsidy":
+            reference_texts = [
+                scheme.description or "",
+                scheme.eligibility or "",
+                scheme.benefits or "",
+                *chunks_by_scheme.get(scheme.id, []),
+            ]
+            matches_reference = any(
+                re.search(r"\binterest\b.{0,60}\bsubsid", text, re.IGNORECASE)
+                or re.search(r"\bsubsid\w*\b.{0,60}\binterest\b", text, re.IGNORECASE)
+                for text in reference_texts
+            )
+        elif reference_type == "income_subsidy":
+            reference_texts = [
+                scheme.description or "",
+                scheme.eligibility or "",
+                scheme.benefits or "",
+                *chunks_by_scheme.get(scheme.id, []),
+            ]
+            matches_reference = any(
+                "subsid" in text.casefold()
+                and (
+                    "income" in text.casefold()
+                    or re.search(
+                        r"\bfamil(?:y|ies)\b.{0,40}\b(?:below|under|less than)\b"
+                        r".{0,40}(?:₹|rs\.?|inr)",
+                        text,
+                        re.IGNORECASE,
+                    )
+                )
+                for text in reference_texts
+            )
+        elif reference_type == "scholarship":
+            matches_reference = "scholarship" in source_text
+        else:
+            matches_reference = "loan" in source_text
+        if matches_reference:
+            matches.append(scheme)
+
+    matches.sort(key=lambda scheme: scheme.id)
+    return matches, True, reference_type
+
+
+def _scheme_followup_context(scheme: Scheme) -> Dict[str, Any]:
+    return {
+        "scheme_id": scheme.id,
+        "scheme_name": scheme.name,
+        "department": scheme.department,
+        "category": scheme.category,
+        "description": scheme.description,
+        "eligibility": scheme.eligibility,
+        "eligibility_rules": scheme.eligibility_rules,
+        "benefits": scheme.benefits,
+        "documents": scheme.documents,
+        "application_steps": scheme.application_steps,
+        "source_url": scheme.official_source_url,
+        "verification_status": scheme.verification_status,
+        "last_verified_at": _format_source_verified_at(scheme.last_verified_at),
+    }
+
+
+def _build_resolved_followup(
+    scheme: Scheme,
+    db: Session,
+    query: str,
+    intent: str,
+    reference_type: Optional[str],
+    profile: Dict[str, Any],
+    user_lang: str,
+    translation_warnings: List[str],
+    user_state: Optional[str],
+) -> Tuple[str, Optional[Dict[str, Any]], List[SourceCitation]]:
+    source = [_scheme_source_citation(scheme)]
+    lower_query = query.casefold()
+
+    if re.search(r"\b(?:interest\s+)?subsid(?:y|ies)\b", lower_query):
+        subsidy_chunks = db.query(SchemeChunk).filter(
+            SchemeChunk.scheme_id == scheme.id,
+            SchemeChunk.verification_status == "approved",
+        ).all()
+        chunk_benefits = [
+            chunk.content
+            for chunk in subsidy_chunks
+            if "subsid" in (chunk.content or "").casefold()
+        ]
+        benefit_text = scheme.benefits or ""
+        if "subsid" not in benefit_text.casefold():
+            benefit_text = " ".join(chunk_benefits)
+        record_texts = [
+            scheme.benefits or "",
+            scheme.eligibility or "",
+            *chunk_benefits,
+        ]
+        record_text = " ".join(record_texts).casefold()
+        interest_subsidy_recorded = any(
+            re.search(r"\binterest\b.{0,60}\bsubsid", text, re.IGNORECASE)
+            or re.search(r"\bsubsid\w*\b.{0,60}\binterest\b", text, re.IGNORECASE)
+            for text in record_texts
+        )
+        requires_interest_subsidy = bool(
+            re.search(r"\binterest\s+subsid(?:y|ies)\b", lower_query)
+        )
+        if "subsid" in record_text and (
+            not requires_interest_subsidy or interest_subsidy_recorded
+        ):
+            message = (
+                f"**{scheme.name}**\n\n"
+                f"Available verified benefit information: {benefit_text}\n\n"
+                "The available record does not provide separate structured eligibility "
+                "rules for this subsidy, so I can’t confirm personal eligibility from it."
+            )
+        else:
+            message = (
+                f"The available verified record for **{scheme.name}** does not specify "
+                "the requested subsidy benefit or its eligibility criteria."
+            )
+        if user_lang != "en":
+            message = _translate_followup_text(message, user_lang, translation_warnings)
+        return message, None, source
+
+    scheme_text = " ".join([
+        scheme.name or "",
+        scheme.description or "",
+        scheme.target_beneficiaries or "",
+        scheme.benefits or "",
+    ]).casefold()
+    if reference_type == "scholarship" and "scholarship" not in scheme_text:
+        message = (
+            f"The verified record describes **{scheme.name}** as an education loan service, "
+            "not a scholarship. I can’t provide scholarship eligibility criteria from this record."
+        )
+        if user_lang != "en":
+            message = _translate_followup_text(message, user_lang, translation_warnings)
+        return message, None, source
+
+    query_type = {
+        "DOCUMENT_ENQUIRY": "documents",
+        "APPLICATION_PROCESS": "application",
+        "ELIGIBILITY_ENQUIRY": "eligibility",
+        "BENEFITS_ENQUIRY": "benefits",
+    }.get(intent)
+    if query_type == "benefits":
+        answer = f"**{scheme.name}**\n\n{scheme.benefits}\n\nOfficial website: {scheme.official_source_url}"
+        if user_lang != "en":
+            answer = _translate_followup_text(answer, user_lang, translation_warnings)
+        return answer, None, source
+
+    answer = _render_scheme_followup(
+        _scheme_followup_context(scheme),
+        query_type or "eligibility",
+        user_lang,
+        translation_warnings,
+        user_state=user_state,
+    )
+
+    eligibility_result = None
+    if intent == "ELIGIBILITY_ENQUIRY" and re.search(
+        r"\b(?:am\s+i\s+eligible|do\s+i\s+qualify|can\s+i\s+apply|would\s+i\s+qualify)\b",
+        lower_query,
+    ):
+        eligibility_result = eligibility_engine.evaluate(
+            profile,
+            scheme.eligibility_rules or {},
+        )
+        if eligibility_result.get("status") == "UNKNOWN":
+            missing = ", ".join(eligibility_result.get("missing_criteria", []))
+            summary = (
+                "I can’t determine your eligibility from the information provided."
+                + (f" Please provide: {missing}." if missing else "")
+            )
+        elif eligibility_result.get("status") == "MATCHED":
+            summary = (
+                "The information provided matches the available structured rules; "
+                "the responsible authority makes the final decision."
+            )
+        else:
+            summary = (
+                "The information provided does not match one or more available "
+                "structured rules; the responsible authority makes the final decision."
+            )
+        if user_lang != "en":
+            summary = _translate_followup_text(summary, user_lang, translation_warnings)
+        answer = f"{answer}\n\n{summary}"
+        eligibility_result = _translate_eligibility_result(
+            eligibility_result,
+            user_lang,
+            translation_warnings,
+        )
+
+    return answer, eligibility_result, source
 
 
 def _is_school_level_education_query(query: str) -> bool:
@@ -170,7 +538,8 @@ def _render_scheme_followup(
     scheme: Dict[str, Any],
     query_type: str,
     user_lang: str,
-    translation_warnings: Optional[List[str]] = None
+    translation_warnings: Optional[List[str]] = None,
+    user_state: Optional[str] = None,
 ) -> str:
     """
     Renders documents, application steps, or eligibility for a previously discussed scheme
@@ -216,12 +585,40 @@ def _render_scheme_followup(
         return "\n\n".join(response_parts)
 
     elif query_type == "application":
-        steps = scheme.get("application_steps", "")
+        steps = scheme.get("application_steps") or ""
+        portal_note = ""
+        if (
+            "ssp karnataka" in steps.casefold()
+            and not (
+                isinstance(user_state, str)
+                and user_state.strip().casefold() == "karnataka"
+            )
+        ):
+            steps = re.sub(
+                r"\s+or\s+State\s+Portal\s*\(e\.g\.\s*SSP\s+Karnataka\s*/\s*SSP\s+Post-Matric\)",
+                "",
+                steps,
+                flags=re.IGNORECASE,
+            )
+            if not isinstance(user_state, str) or not user_state.strip() or user_state.strip().casefold() == "all india":
+                portal_note = (
+                    "Which state are you studying in? I can then help you find the "
+                    "appropriate state-specific application portal."
+                )
+            else:
+                portal_note = (
+                    "I couldn't verify the state-specific application portal. Please check "
+                    "with the relevant state government department or official scholarship portal."
+                )
         steps_translated = (
             trans_entry["how_to_apply"][user_lang]
-            if trans_entry and user_lang in trans_entry.get("how_to_apply", {})
+            if not portal_note and trans_entry and user_lang in trans_entry.get("how_to_apply", {})
             else _translate_followup_text(steps, user_lang, warnings) if steps and user_lang != "en" else steps
         )
+        if portal_note and user_lang != "en":
+            portal_note = _translate_followup_text(portal_note, user_lang, warnings)
+        if portal_note:
+            steps_translated = f"{steps_translated}\n\n{portal_note}"
         headers = {
             "en": f"**How to Apply for {name}**:\n\n{steps_translated}\n\nOfficial website: {url}\n\nWould you like me to check the required documents or eligibility criteria?",
             "kn": f"**{name} ಯೋಜನೆಗೆ ಅರ್ಜಿ ಸಲ್ಲಿಸುವ ವಿಧಾನ**:\n\n{steps_translated}\n\nಅಧಿಕೃತ ಜಾಲತಾಣ: {url}\n\nನೀವು ಅಗತ್ಯ ದಾಖಲೆಗಳ ಪಟ್ಟಿ ಅಥವಾ ಅರ್ಹತಾ ಮಾನದಂಡಗಳನ್ನು ಪರಿಶೀಲಿಸಲು ಬಯಸುವಿರಾ?",
@@ -264,6 +661,7 @@ def _fast_reply(
     retrieval_sufficient: bool = True,
     generation_mode: str = "local_template",
     top_similarity: float = 1.0,
+    eligibility_result: Optional[Dict[str, Any]] = None,
 ) -> ChatResponse:
     warnings = translation_warnings if translation_warnings is not None else []
     if user_lang != "en" and user_lang not in conversational_templates.RESPONSES:
@@ -301,6 +699,7 @@ def _fast_reply(
         top_similarity=top_similarity,
         generation_mode=generation_mode,
         language=user_lang,
+        eligibility_result=eligibility_result,
     )
     return ChatResponse(
         answer=answer,
@@ -311,7 +710,7 @@ def _fast_reply(
         detected_pii=detected_pii,
         sources=sources or [],
         official_sources=sources or [],
-        eligibility_result=None,
+        eligibility_result=eligibility_result,
         retrieval_sufficient=retrieval_sufficient,
         grounded_scheme_used=bool(sources),
         top_similarity=top_similarity,
@@ -429,6 +828,31 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
     # Step 4: Intent Recognition Layer
     intent, confidence, intent_meta = intent_recognizer.classify_intent(scrubbed_query, context=session)
     explicit_schemes = intent_meta.get("explicit_schemes", [])
+    pending_flow = session.get("pending_flow")
+    student_flow_active = pending_flow in {
+        "STUDENT_AWAITING_STATE",
+        "STUDENT_AWAITING_GOAL",
+    }
+    if (
+        (student_flow_active or session.get("student_search_query"))
+        and not _student_context_is_related(
+            scrubbed_query,
+            intent,
+            pending_flow,
+            explicit_schemes,
+            current_profile,
+        )
+    ):
+        session["student_search_query"] = None
+        if student_flow_active:
+            session["pending_flow"] = None
+            session["pending_question"] = None
+        if intent == "FOLLOW_UP_RESPONSE":
+            intent, confidence, intent_meta = intent_recognizer.classify_intent(
+                scrubbed_query,
+            )
+            explicit_schemes = intent_meta.get("explicit_schemes", [])
+
     max_schemes = (
         len(explicit_schemes)
         if explicit_schemes and intent not in {"ALTERNATIVE_SCHEMES", "COMPARE_SCHEMES"}
@@ -506,7 +930,8 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 last_scheme,
                 "application" if "apply" in scrubbed_query.lower() else ("documents" if "document" in scrubbed_query.lower() else "eligibility"),
                 user_lang,
-                translation_warnings
+                translation_warnings,
+                user_state=current_profile.get("state"),
             )
             if not formatted:
                 outcome = translator.translate_from_english_with_status(
@@ -570,12 +995,82 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
         )
 
     # =========================================================================
+    # MULTI-TURN CONVERSATION CONTEXT: Resolve named schemes and benefits first
+    # =========================================================================
+    followup_intents = {
+        "DOCUMENT_ENQUIRY",
+        "APPLICATION_PROCESS",
+        "ELIGIBILITY_ENQUIRY",
+        "BENEFITS_ENQUIRY",
+    }
+    followup_has_reference = False
+    if intent in followup_intents:
+        candidates, followup_has_reference, reference_type = _resolve_followup_schemes(
+            scrubbed_query,
+            db,
+        )
+        if len(candidates) > 1:
+            names = ", ".join(scheme.name for scheme in candidates[:4])
+            clarification = (
+                f"I found more than one verified scheme matching that reference: {names}. "
+                "Which scheme would you like me to check?"
+            )
+            if user_lang != "en":
+                clarification = _translate_followup_text(
+                    clarification,
+                    user_lang,
+                    translation_warnings,
+                )
+            return _fast_reply(
+                req,
+                session_id,
+                user_lang,
+                clarification,
+                "CLARIFY",
+                detected_pii,
+                pii_found,
+                sources=[_scheme_source_citation(scheme) for scheme in candidates[:4]],
+                translation_warnings=translation_warnings,
+            )
+        if len(candidates) == 1:
+            answer, eligibility_result, sources = _build_resolved_followup(
+                candidates[0],
+                db,
+                scrubbed_query,
+                intent,
+                reference_type,
+                current_profile,
+                user_lang,
+                translation_warnings,
+                current_profile.get("state"),
+            )
+            return _fast_reply(
+                req,
+                session_id,
+                user_lang,
+                answer,
+                intent,
+                detected_pii,
+                pii_found,
+                conversational_templates.get_followup_suggestions("scheme_general", user_lang),
+                sources=sources,
+                translation_warnings=translation_warnings,
+                eligibility_result=eligibility_result,
+            )
+
+    # =========================================================================
     # MULTI-TURN CONVERSATION CONTEXT: Follow-up Questions on Discussed Scheme
     # =========================================================================
-    last_scheme = session.get("last_discussed_scheme")
+    last_scheme = None if followup_has_reference else session.get("last_discussed_scheme")
     if last_scheme:
         if intent == "DOCUMENT_ENQUIRY":
-            answer = _render_scheme_followup(last_scheme, "documents", user_lang, translation_warnings)
+            answer = _render_scheme_followup(
+                last_scheme,
+                "documents",
+                user_lang,
+                translation_warnings,
+                user_state=current_profile.get("state"),
+            )
             source_cite = [_scheme_source_citation(last_scheme)]
             return _fast_reply(
                 req, session_id, user_lang, answer, "DOCUMENT_ENQUIRY", detected_pii, pii_found,
@@ -584,7 +1079,13 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 translation_warnings=translation_warnings
             )
         elif intent == "APPLICATION_PROCESS":
-            answer = _render_scheme_followup(last_scheme, "application", user_lang, translation_warnings)
+            answer = _render_scheme_followup(
+                last_scheme,
+                "application",
+                user_lang,
+                translation_warnings,
+                user_state=current_profile.get("state"),
+            )
             source_cite = [_scheme_source_citation(last_scheme)]
             return _fast_reply(
                 req, session_id, user_lang, answer, "APPLICATION_PROCESS", detected_pii, pii_found,
@@ -603,13 +1104,56 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                         pending_q="ASK_HEAD_OF_FAMILY", pending_flow="WOMEN_FLOW", pending_topic="Gruha Lakshmi",
                         sources=[_scheme_source_citation(last_scheme)]
                     )
-            answer = _render_scheme_followup(last_scheme, "eligibility", user_lang, translation_warnings)
+            answer = _render_scheme_followup(
+                last_scheme,
+                "eligibility",
+                user_lang,
+                translation_warnings,
+                user_state=current_profile.get("state"),
+            )
+            eligibility_result = None
+            if re.search(
+                r"\b(?:am\s+i\s+eligible|do\s+i\s+qualify|can\s+i\s+apply|would\s+i\s+qualify)\b",
+                scrubbed_query.casefold(),
+            ):
+                eligibility_result = eligibility_engine.evaluate(
+                    current_profile,
+                    last_scheme.get("eligibility_rules") or {},
+                )
+                if eligibility_result.get("status") == "UNKNOWN":
+                    missing = ", ".join(eligibility_result.get("missing_criteria", []))
+                    summary = "I can’t determine your eligibility from the information provided."
+                    if missing:
+                        summary += f" Please provide: {missing}."
+                elif eligibility_result.get("status") == "MATCHED":
+                    summary = (
+                        "The information provided matches the available structured rules; "
+                        "the responsible authority makes the final decision."
+                    )
+                else:
+                    summary = (
+                        "The information provided does not match one or more available "
+                        "structured rules; the responsible authority makes the final decision."
+                    )
+                if user_lang != "en":
+                    summary = _translate_followup_text(
+                        summary,
+                        user_lang,
+                        translation_warnings,
+                    )
+                answer = f"{answer}\n\n{summary}"
+                eligibility_result = _translate_eligibility_result(
+                    eligibility_result,
+                    user_lang,
+                    translation_warnings,
+                )
             source_cite = [_scheme_source_citation(last_scheme)]
             return _fast_reply(
                 req, session_id, user_lang, answer, "ELIGIBILITY_ENQUIRY", detected_pii, pii_found,
                 conversational_templates.get_followup_suggestions("scheme_general", user_lang),
                 sources=source_cite,
-                translation_warnings=translation_warnings
+                translation_warnings=translation_warnings,
+                eligibility_result=eligibility_result,
             )
 
     # =========================================================================
@@ -883,68 +1427,171 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 sources=source_cite
             )
 
-    # Student Flow Step 1: User says "I am a student"
-    if intent == "STUDENT_INTRO" and not pending_flow:
-        session["user_profile"]["occupation"] = "student"
-        return _fast_reply(
-            req, session_id, user_lang,
-            conversational_templates.get_template("student_intro", user_lang),
-            "STUDENT_INTRO", detected_pii, pii_found,
-            conversational_templates.get_followup_suggestions("student_intro", user_lang),
-            pending_q="ASK_EDUCATION_GOAL", pending_flow="STUDENT_AWAITING_GOAL"
-        )
+    student_query_for_rag = None
 
-    # Student Flow Step 2: User says "Scholarship"
-    if (pending_flow == "STUDENT_AWAITING_GOAL" or intent == "SCHOLARSHIP_ENQUIRY") and not current_profile.get("state"):
-        if any(w in scrubbed_query.lower() for w in ["scholarship", "fellowship", "ಶಿಷ್ಯವೇತನ", "ವಿದ್ಯಾರ್ಥಿವೇತನ", "छात्रवृत्ति", "கல்வி"]):
-            session["user_profile"]["education_goal"] = "scholarship"
+    # Student Flow Step 1: Route natural student-assistance requests into the state-aware flow.
+    if intent == "STUDENT_INTRO" and not pending_flow:
+        if intent_meta.get("student_assistance"):
+            if re.search(r"\b(?:i am|i'm)\s+(?:a\s+)?student\b|\bstudying\s+(?:in|at)\b", scrubbed_query.casefold()):
+                session["user_profile"]["occupation"] = "student"
+            session["student_search_query"] = scrubbed_query
+            session["user_profile"]["education_goal"] = "education_assistance"
+            if not current_profile.get("state"):
+                return _fast_reply(
+                    req,
+                    session_id,
+                    user_lang,
+                    conversational_templates.get_template("student_ask_state", user_lang),
+                    "CLARIFY",
+                    detected_pii,
+                    pii_found,
+                    conversational_templates.get_followup_suggestions("student_intro", user_lang),
+                    pending_q="ASK_STATE",
+                    pending_flow="STUDENT_AWAITING_STATE",
+                )
+        else:
+            session["user_profile"]["occupation"] = "student"
             return _fast_reply(
-                req, session_id, user_lang,
-                conversational_templates.get_template("student_ask_state", user_lang),
-                "CLARIFY", detected_pii, pii_found,
-                ["Karnataka", "Tamil Nadu", "Maharashtra", "Uttar Pradesh"],
-                pending_q="ASK_STATE", pending_flow="STUDENT_AWAITING_STATE"
+                req,
+                session_id,
+                user_lang,
+                conversational_templates.get_template("student_intro", user_lang),
+                "STUDENT_INTRO",
+                detected_pii,
+                pii_found,
+                conversational_templates.get_followup_suggestions("student_intro", user_lang),
+                pending_q="ASK_EDUCATION_GOAL",
+                pending_flow="STUDENT_AWAITING_GOAL",
             )
 
-    # Student Flow Step 3: User specifies State (e.g. "Karnataka")
-    if pending_flow == "STUDENT_AWAITING_STATE" and (current_profile.get("state") or any(s in scrubbed_query.lower() for s in ["karnataka", "ಕರ್ನಾಟಕ", "कर्नाटक", "தமிழ்நாடு", "tamil nadu", "maharashtra", "delhi", "bihar", "up"])):
-        st = current_profile.get("state") or "Karnataka"
-        intro_prefix = conversational_templates.get_template("checking_state_schemes", user_lang).format(state=st)
+    # Student Flow Step 2: Preserve the citizen's requested type of assistance.
+    if (
+        pending_flow == "STUDENT_AWAITING_GOAL"
+        or intent == "SCHOLARSHIP_ENQUIRY"
+    ) and not current_profile.get("state"):
+        if any(
+            word in scrubbed_query.casefold()
+            for word in [
+                "scholarship", "fellowship", "stipend", "loan",
+                "financial assistance", "financial aid", "education funding",
+                "ಶಿಷ್ಯವೇತನ", "ವಿದ್ಯಾರ್ಥಿವೇತನ", "ಸ್ಕಾಲರ್‌ಶಿಪ್",
+                "छात्रवृत्ति", "स्कॉलरशिप", "கல்வி உதவித்தொகை",
+            ]
+        ):
+            previous_search = session.get("student_search_query")
+            session["student_search_query"] = " ".join(
+                part for part in (previous_search, scrubbed_query) if part
+            )
+            session["user_profile"]["education_goal"] = (
+                "education_loan"
+                if "loan" in scrubbed_query.casefold()
+                else "scholarship"
+                if "scholarship" in scrubbed_query.casefold()
+                or "fellowship" in scrubbed_query.casefold()
+                else "education_assistance"
+            )
+            return _fast_reply(
+                req,
+                session_id,
+                user_lang,
+                conversational_templates.get_template("student_ask_state", user_lang),
+                "CLARIFY",
+                detected_pii,
+                pii_found,
+                conversational_templates.get_followup_suggestions("student_intro", user_lang),
+                pending_q="ASK_STATE",
+                pending_flow="STUDENT_AWAITING_STATE",
+            )
+
+    # Student Flow Step 3: Use the actual request and explicit profile; never default a state.
+    if pending_flow == "STUDENT_AWAITING_STATE":
+        st = current_profile.get("state")
+        if not st:
+            return _fast_reply(
+                req,
+                session_id,
+                user_lang,
+                conversational_templates.get_template("student_ask_state", user_lang),
+                "CLARIFY",
+                detected_pii,
+                pii_found,
+                conversational_templates.get_followup_suggestions("student_intro", user_lang),
+                pending_q="ASK_STATE",
+                pending_flow="STUDENT_AWAITING_STATE",
+            )
+
+        intro_prefix = conversational_templates.get_template(
+            "checking_state_schemes",
+            user_lang,
+        ).format(state=st)
+        student_query = session.get("student_search_query") or scrubbed_query
+        student_query_lang = (
+            intent_recognizer.detect_script_language(student_query) or user_lang
+        )
+        student_query_en = translator.translate_to_english(
+            student_query,
+            source_lang=student_query_lang,
+        )
+        student_query_for_rag = f"{student_query_en} {st}".strip()
         session["pending_flow"] = None
         session["pending_question"] = None
 
-        rag_res = rag_pipeline.retrieve(query=f"Post-Matric Scholarship Scheme for SC/ST/OBC Students Education {st}", db=db, category="Education")
+        rag_res = rag_pipeline.retrieve(
+            query=student_query_for_rag,
+            db=db,
+            category="Education",
+            threshold=CHAT_RETRIEVAL_THRESHOLD,
+            user_profile=current_profile,
+            max_schemes=max_schemes,
+        )
+        _log_retrieval_result(rag_res, CHAT_RETRIEVAL_THRESHOLD)
         if rag_res.get("chunks"):
-            top_chunk = rag_res["chunks"][0]
+            state_safe_chunks = [
+                _sanitize_state_specific_chunk(chunk, st)
+                for chunk in rag_res["chunks"]
+            ]
+            top_chunk = state_safe_chunks[0]
             s_obj = db.query(Scheme).filter(Scheme.id == top_chunk["scheme_id"]).first()
             if s_obj:
-                conversation_manager.set_discussed_scheme(session_id, {
-                    "scheme_id": s_obj.id,
-                    "scheme_name": s_obj.name,
-                    "department": s_obj.department,
-                    "category": s_obj.category,
-                    "description": s_obj.description,
-                    "eligibility": s_obj.eligibility,
-                    "benefits": s_obj.benefits,
-                    "documents": s_obj.documents,
-                    "application_steps": s_obj.application_steps,
-                    "source_url": s_obj.official_source_url,
-                    "verification_status": s_obj.verification_status,
-                    "last_verified_at": _format_source_verified_at(s_obj.last_verified_at)
-                })
+                scheme_context = _scheme_followup_context(s_obj)
+                conversation_manager.set_discussed_scheme(session_id, scheme_context)
+                eligibility_result = eligibility_engine.evaluate(
+                    current_profile,
+                    s_obj.eligibility_rules or {},
+                )
+            else:
+                eligibility_result = eligibility_engine.evaluate(
+                    current_profile,
+                    top_chunk.get("eligibility_rules") or {},
+                )
+            session["student_search_query"] = None
             answer_body = llm_engine.generate_response(
-                query="Post-Matric Scholarship Scheme",
-                retrieved_context=rag_res["chunks"],
+                query=student_query_en,
+                retrieved_context=state_safe_chunks,
+                eligibility_result=eligibility_result,
                 target_language=user_lang,
-                translation_warnings=translation_warnings
+                translation_warnings=translation_warnings,
             )
             final_ans = intro_prefix + "\n\n" + answer_body
             source_cite = [_scheme_source_citation(top_chunk)]
+            eligibility_result = _translate_eligibility_result(
+                eligibility_result,
+                user_lang,
+                translation_warnings,
+            )
             return _fast_reply(
-                req, session_id, user_lang, final_ans, "SCHEME_ENQUIRY", detected_pii, pii_found,
+                req,
+                session_id,
+                user_lang,
+                final_ans,
+                "SCHEME_ENQUIRY",
+                detected_pii,
+                pii_found,
                 conversational_templates.get_followup_suggestions("scheme_education", user_lang),
                 sources=source_cite,
-                translation_warnings=translation_warnings
+                translation_warnings=translation_warnings,
+                top_similarity=rag_res.get("top_similarity", 0.0),
+                eligibility_result=eligibility_result,
             )
 
 
@@ -1005,7 +1652,13 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
     # =========================================================================
 
     query_for_rag = scrubbed_query
-    if intent == "FOLLOW_UP_RESPONSE" or len(scrubbed_query.split()) <= 4:
+    stored_student_query = session.get("student_search_query")
+    if stored_student_query and stored_student_query != scrubbed_query:
+        query_for_rag = f"{stored_student_query} {scrubbed_query}"
+    session["student_search_query"] = None
+    if not stored_student_query and (
+        intent == "FOLLOW_UP_RESPONSE" or len(scrubbed_query.split()) <= 4
+    ):
         context_parts = []
         if current_profile.get("occupation"):
             context_parts.append(current_profile["occupation"])
@@ -1045,10 +1698,10 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
         query=query_en,
         db=db,
         category=active_category,
-        threshold=0.60,
-        max_schemes=max_schemes
+        threshold=CHAT_RETRIEVAL_THRESHOLD,
+        user_profile=current_profile,
+        max_schemes=max_schemes,
     )
-
     is_sufficient = rag_res.get("is_sufficient", False)
     retrieved_chunks = rag_res.get("chunks", [])
     top_similarity = rag_res.get("top_similarity", 0.0)
@@ -1060,8 +1713,9 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 query=query_en,
                 db=db,
                 category="all",
-                threshold=0.60,
-                max_schemes=max_schemes
+                threshold=CHAT_RETRIEVAL_THRESHOLD,
+                user_profile=current_profile,
+                max_schemes=max_schemes,
             )
             if rag_res_all.get("is_sufficient") and rag_res_all.get("chunks"):
                 is_sufficient = True
@@ -1078,6 +1732,30 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
             if _is_verified_school_level_scheme(chunk)
         ]
         is_sufficient = bool(retrieved_chunks)
+
+    user_state = current_profile.get("state")
+    state_specific_guidance_withheld = (
+        not (
+            isinstance(user_state, str)
+            and user_state.strip().casefold() == "karnataka"
+        )
+        and any(
+            _chunk_has_karnataka_portal_guidance(chunk)
+            for chunk in retrieved_chunks
+        )
+    )
+    retrieved_chunks = [
+        _sanitize_state_specific_chunk(chunk, current_profile.get("state"))
+        for chunk in retrieved_chunks
+    ]
+    _log_retrieval_result(
+        {
+            "is_sufficient": is_sufficient,
+            "top_similarity": top_similarity,
+            "chunks": retrieved_chunks,
+        },
+        CHAT_RETRIEVAL_THRESHOLD,
+    )
 
     if not is_sufficient or not retrieved_chunks:
         abstain_text_lang = conversational_templates.get_template("abstain_unverified", user_lang)
@@ -1164,7 +1842,6 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
 
     # Validate that non-English requests actually contain the target language script
     # If the model fails or returns English, gracefully handle by generating directly via grounded native generator
-    import re
     if user_lang == "kn" and not re.search(r'[\u0C80-\u0CFF]', validated_answer):
         validated_answer = llm_engine._generate_fallback_grounded_answer(
             query=scrubbed_query,
@@ -1197,6 +1874,29 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
             target_language=user_lang,
             translation_warnings=translation_warnings
         )
+
+    if state_specific_guidance_withheld and intent == "APPLICATION_PROCESS":
+        if (
+            not isinstance(user_state, str)
+            or not user_state.strip()
+            or user_state.strip().casefold() == "all india"
+        ):
+            portal_note = (
+                "Which state are you studying in? I can then help you find the "
+                "appropriate state-specific application portal."
+            )
+        else:
+            portal_note = (
+                "I couldn't verify the state-specific application portal. Please check "
+                "with the relevant state government department or official scholarship portal."
+            )
+        if user_lang != "en":
+            portal_note = _translate_followup_text(
+                portal_note,
+                user_lang,
+                translation_warnings,
+            )
+        validated_answer = f"{validated_answer}\n\n{portal_note}"
 
     # Direct multilingual generation is complete; no post-translation is needed
     final_answer_lang = validated_answer

@@ -87,6 +87,7 @@ class ConversationManager:
             "pending_question": None,
             "pending_topic": None,
             "pending_flow": None,
+            "student_search_query": None,
             "previous_questions": [],
             "last_intent": None,
             "created_at": time.time(),
@@ -172,6 +173,7 @@ class ConversationManager:
             sess_dict["pending_question"] = ctx.get("pending_question")
             sess_dict["pending_topic"] = ctx.get("pending_topic")
             sess_dict["pending_flow"] = ctx.get("pending_flow")
+            sess_dict["student_search_query"] = ctx.get("student_search_query")
             sess_dict["previous_questions"] = ctx.get("previous_questions", [])
             sess_dict["last_intent"] = ctx.get("last_intent")
             return sess_dict
@@ -195,6 +197,7 @@ class ConversationManager:
                 "pending_question": session.get("pending_question"),
                 "pending_topic": session.get("pending_topic"),
                 "pending_flow": session.get("pending_flow"),
+                "student_search_query": session.get("student_search_query"),
                 "previous_questions": session.get("previous_questions", [])[-20:],
                 "last_intent": session.get("last_intent"),
             }
@@ -765,6 +768,10 @@ class ConversationManager:
                     extracted["education_status"] = ["higher_education", "college"]
                     extracted["course"] = c.upper()
                     break
+        elif re.search(r'\b(college|university|higher\s+education)\b', t_low):
+            extracted["education_status"] = ["higher_education", "college"]
+        elif re.search(r'\b(school|secondary\s+education)\b', t_low):
+            extracted["education_status"] = ["school"]
 
         return extracted
 
