@@ -38,7 +38,117 @@ SAFE_NUMERIC_PROFILE_KEYS = {
     "landareahectares",
     "householdsize",
     "familysize",
+    "childrencount",
 }
+
+INDIAN_STATE_ALIASES = {
+    "andhra pradesh": "Andhra Pradesh",
+    "andhra": "Andhra Pradesh",
+    "arunachal pradesh": "Arunachal Pradesh",
+    "assam": "Assam",
+    "bihar": "Bihar",
+    "chhattisgarh": "Chhattisgarh",
+    "chattisgarh": "Chhattisgarh",
+    "goa": "Goa",
+    "gujarat": "Gujarat",
+    "haryana": "Haryana",
+    "himachal pradesh": "Himachal Pradesh",
+    "jharkhand": "Jharkhand",
+    "karnataka": "Karnataka",
+    "kerala": "Kerala",
+    "madhya pradesh": "Madhya Pradesh",
+    "mp": "Madhya Pradesh",
+    "maharashtra": "Maharashtra",
+    "manipur": "Manipur",
+    "meghalaya": "Meghalaya",
+    "mizoram": "Mizoram",
+    "nagaland": "Nagaland",
+    "odisha": "Odisha",
+    "orissa": "Odisha",
+    "punjab": "Punjab",
+    "rajasthan": "Rajasthan",
+    "sikkim": "Sikkim",
+    "tamil nadu": "Tamil Nadu",
+    "tamilnadu": "Tamil Nadu",
+    "telangana": "Telangana",
+    "tripura": "Tripura",
+    "uttar pradesh": "Uttar Pradesh",
+    "up": "Uttar Pradesh",
+    "uttarakhand": "Uttarakhand",
+    "uttaranchal": "Uttarakhand",
+    "telengana": "Telangana",
+    "west bengal": "West Bengal",
+    "andaman and nicobar islands": "Andaman and Nicobar Islands",
+    "andaman & nicobar islands": "Andaman and Nicobar Islands",
+    "andaman and nicobar": "Andaman and Nicobar Islands",
+    "andaman nicobar islands": "Andaman and Nicobar Islands",
+    "andaman nicobar": "Andaman and Nicobar Islands",
+    "andaman & nicobar": "Andaman and Nicobar Islands",
+    "chandigarh": "Chandigarh",
+    "dadra and nagar haveli and daman and diu": "Dadra and Nagar Haveli and Daman and Diu",
+    "dadra & nagar haveli and daman & diu": "Dadra and Nagar Haveli and Daman and Diu",
+    "dadra nagar haveli": "Dadra and Nagar Haveli and Daman and Diu",
+    "dadra nagar haveli and daman diu": "Dadra and Nagar Haveli and Daman and Diu",
+    "daman and diu": "Dadra and Nagar Haveli and Daman and Diu",
+    "daman & diu": "Dadra and Nagar Haveli and Daman and Diu",
+    "delhi": "Delhi",
+    "nct of delhi": "Delhi",
+    "new delhi": "Delhi",
+    "jammu and kashmir": "Jammu and Kashmir",
+    "jammu & kashmir": "Jammu and Kashmir",
+    "jammu kashmir": "Jammu and Kashmir",
+    "jammu-kashmir": "Jammu and Kashmir",
+    "j&k": "Jammu and Kashmir",
+    "ladakh": "Ladakh",
+    "lakshadweep": "Lakshadweep",
+    "puducherry": "Puducherry",
+    "pondicherry": "Puducherry",
+    "ಕರ್ನಾಟಕ": "Karnataka",
+    "ಕರ್ನಾಟಕದ": "Karnataka",
+    "ತಮಿಳುನಾಡು": "Tamil Nadu",
+    "ಕೇರಳ": "Kerala",
+    "ಆಂಧ್ರಪ್ರದೇಶ": "Andhra Pradesh",
+    "ಆಂಧ್ರ": "Andhra Pradesh",
+    "ತೆಲಂಗಾಣ": "Telangana",
+    "ಮಹಾರಾಷ್ಟ್ರ": "Maharashtra",
+    "महाराष्ट्र": "Maharashtra",
+    "कर्नाटक": "Karnataka",
+    "तमिलनाडु": "Tamil Nadu",
+    "उत्तर प्रदेश": "Uttar Pradesh",
+    "बिहार": "Bihar",
+    "केरल": "Kerala",
+    "राजस्थान": "Rajasthan",
+    "मध्य प्रदेश": "Madhya Pradesh",
+    "पंजाब": "Punjab",
+    "गुजरात": "Gujarat",
+    "தமிழ்நாடு": "Tamil Nadu",
+    "கர்நாடகா": "Karnataka",
+}
+
+PERSONAL_INCOME_PATTERN = re.compile(
+    r"\b(?:my|our)\s+(?:(?:annual|yearly)\s+)?"
+    r"(?:(?:family|household)(?:'s)?\s+)?income\b|"
+    r"\b(?:my|our)\s+(?:family|household)(?:'s)?\s+"
+    r"(?:(?:annual|yearly)\s+)?income\b",
+    re.IGNORECASE,
+)
+INCOME_ZERO_PATTERN = re.compile(
+    r"^\s*(?:(?:is|of|around|about|approximately|roughly)\s+|:\s*)?"
+    r"(?:₹|rs\.?|inr)?\s*(?:zero|nil|ಶೂನ್ಯ|ಸೊನ್ನೆ|शून्य|பூஜ்ஜியம்|பூஜ்யம்|പൂജ്യം)"
+    r"(?:\s*(?:per\s+year|per\s+annum|annually|yearly))?[.!]?\s*$",
+    re.IGNORECASE,
+)
+INCOME_AMOUNT_PATTERN = re.compile(
+    r"^\s*(?:(?:is|of|around|about|approximately|roughly)\s+|:\s*)?"
+    r"(?:₹|rs\.?|inr)?\s*(?P<amount>\d[\d,]*(?:\.\d+)?)\s*"
+    r"(?P<unit>lakhs?|lacs?|lac|l\b|ಲಕ್ಷ|लाख|லட்சம்)?"
+    r"(?:\s*(?:per\s+year|per\s+annum|annually|yearly))?[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+
+class SessionContextExpiryError(RuntimeError):
+    """Raised when expired session context cannot be cleared durably."""
 
 
 class ConversationManager:
@@ -62,14 +172,113 @@ class ConversationManager:
         return f"sess_{secrets.token_urlsafe(32)}"
 
     def _cleanup_expired(self):
-        """Removes idle entries from the in-memory cache (DB records remain persisted)."""
+        """Lazily clears expired context on access; transcript rows are retained."""
         now = time.time()
         expired_ids = [
             sid for sid, s in self.sessions.items()
             if now - s.get("last_active", now) > self.ttl_seconds
         ]
         for sid in expired_ids:
+            session = self.sessions[sid]
+            self._clear_expired_context_from_db(
+                sid,
+                session.get("client_id") or "default",
+            )
             del self.sessions[sid]
+
+    @staticmethod
+    def _clear_expired_context(db, db_session) -> float:
+        context_started_at = time.time()
+        try:
+            db_session.title = "New Conversation"
+            db_session.context_json = {"context_started_at": context_started_at}
+            db_session.updated_at = datetime.now(timezone.utc)
+            db.commit()
+        except Exception as error:
+            db.rollback()
+            logger.warning(
+                "Failed to clear expired chat context (%s)",
+                type(error).__name__,
+            )
+            raise SessionContextExpiryError(
+                "Unable to clear expired chat context"
+            ) from None
+        return context_started_at
+
+    def _clear_expired_context_from_db(self, session_id: str, client_id: str) -> None:
+        db = SessionLocal()
+        try:
+            db_session = db.query(ChatSession).filter(
+                ChatSession.id == session_id,
+                ChatSession.client_id == client_id,
+            ).first()
+            if db_session:
+                self._clear_expired_context(db, db_session)
+        except SessionContextExpiryError:
+            raise
+        except Exception as error:
+            db.rollback()
+            logger.warning(
+                "Failed to clear expired chat context (%s)",
+                type(error).__name__,
+            )
+            raise SessionContextExpiryError(
+                "Unable to clear expired chat context"
+            ) from None
+        finally:
+            db.close()
+
+    def _db_session_is_expired(self, db_session, now=None) -> bool:
+        now = now or datetime.now(timezone.utc)
+        last_active = db_session.updated_at or db_session.created_at
+        if last_active and last_active.tzinfo is None:
+            last_active = last_active.replace(tzinfo=timezone.utc)
+        return bool(
+            last_active
+            and (now - last_active).total_seconds() > self.ttl_seconds
+        )
+
+    @staticmethod
+    def _income_amount_value(income_text: str) -> Optional[int]:
+        if INCOME_ZERO_PATTERN.fullmatch(income_text):
+            return 0
+
+        match = INCOME_AMOUNT_PATTERN.fullmatch(income_text)
+        if not match:
+            return None
+        try:
+            amount = float(match.group("amount").replace(",", ""))
+        except ValueError:
+            return None
+
+        unit = (match.group("unit") or "").casefold()
+        if unit in {"lakh", "lakhs", "lac", "lacs", "l", "ಲಕ್ಷ", "लाख", "லட்சம்"}:
+            amount *= 100000
+        return int(amount)
+
+    @classmethod
+    def income_answer_is_ambiguous(
+        cls,
+        text: str,
+        pending_question: Optional[str],
+    ) -> bool:
+        if pending_question not in {"ASK_INCOME", "ASK_ANNUAL_INCOME"}:
+            return False
+
+        income_match = PERSONAL_INCOME_PATTERN.search(text or "")
+        income_text = (text or "")[income_match.end():] if income_match else text or ""
+        income_text = re.split(r"[!?;\n]|\.(?=\s|$)", income_text, maxsplit=1)[0]
+        if cls._income_amount_value(income_text.strip()) is not None:
+            return False
+
+        return bool(
+            re.search(
+                r"\d|₹|\b(?:rs\.?|inr|lakh|lakhs|lac|lacs|thousand|"
+                r"zero|nil|ಶೂನ್ಯ|ಸೊನ್ನೆ|शून्य|பூஜ்ஜியம்|பூஜ்யம்|പൂജ്യം)\b",
+                text or "",
+                re.IGNORECASE,
+            )
+        )
 
     def _default_session_dict(self, session_id: str, client_id: str = "default", language: str = "en", category: str = "all") -> Dict[str, Any]:
         return {
@@ -90,6 +299,7 @@ class ConversationManager:
             "student_search_query": None,
             "previous_questions": [],
             "last_intent": None,
+            "context_started_at": time.time(),
             "created_at": time.time(),
             "last_active": time.time()
         }
@@ -147,6 +357,28 @@ class ConversationManager:
                 return None
 
             ctx = db_sess.context_json if isinstance(db_sess.context_json, dict) else {}
+            now = datetime.now(timezone.utc)
+            if self._db_session_is_expired(db_sess, now):
+                context_started_at = self._clear_expired_context(db, db_sess)
+                sess_dict = self._default_session_dict(
+                    session_id=db_sess.id,
+                    client_id=db_sess.client_id,
+                    language=db_sess.language or "en",
+                    category=db_sess.category or "all",
+                )
+                sess_dict["title"] = "New Conversation"
+                sess_dict["context_started_at"] = context_started_at
+                return sess_dict
+
+            context_started_at = ctx.get("context_started_at")
+            try:
+                context_started_at = float(context_started_at)
+            except (TypeError, ValueError):
+                created_at = db_sess.created_at or now
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+                context_started_at = created_at.timestamp()
+
             msgs = db.query(ChatMessage).filter(ChatMessage.session_id == session_id).order_by(ChatMessage.id.asc()).all()
             short_history = [
                 {
@@ -155,6 +387,12 @@ class ConversationManager:
                     "timestamp": m.created_at.timestamp() if m.created_at else time.time()
                 }
                 for m in msgs[-16:]
+                if m.created_at
+                and (
+                    m.created_at.replace(tzinfo=timezone.utc)
+                    if m.created_at.tzinfo is None
+                    else m.created_at
+                ).timestamp() >= context_started_at
             ]
 
             sess_dict = self._default_session_dict(
@@ -176,7 +414,10 @@ class ConversationManager:
             sess_dict["student_search_query"] = ctx.get("student_search_query")
             sess_dict["previous_questions"] = ctx.get("previous_questions", [])
             sess_dict["last_intent"] = ctx.get("last_intent")
+            sess_dict["context_started_at"] = context_started_at
             return sess_dict
+        except SessionContextExpiryError:
+            raise
         except Exception as e:
             logger.warning("Failed to load chat session from DB (%s)", type(e).__name__)
             return None
@@ -200,6 +441,7 @@ class ConversationManager:
                 "student_search_query": session.get("student_search_query"),
                 "previous_questions": session.get("previous_questions", [])[-20:],
                 "last_intent": session.get("last_intent"),
+                "context_started_at": session.get("context_started_at", time.time()),
             }
             now_dt = datetime.now(timezone.utc)
             if not db_sess:
@@ -280,7 +522,7 @@ class ConversationManager:
         return fresh
 
     def reset_session(self, session_id: str, client_id: str) -> bool:
-        """Resets dialogue state, messages, and profile for a clean session."""
+        """Clears the active context and transcript for an explicit user reset."""
         cached_session = self.sessions.get(session_id)
         if cached_session and cached_session.get("client_id") != client_id:
             return False
@@ -292,10 +534,13 @@ class ConversationManager:
             if not cached_session and not db_sess:
                 return False
             if db_sess:
-                db.query(ChatMessage).filter(ChatMessage.session_id == session_id).delete()
+                db.query(ChatMessage).filter(
+                    ChatMessage.session_id == session_id
+                ).delete()
                 db_sess.title = "New Conversation"
-                db_sess.context_json = {}
-                db_sess.updated_at = datetime.now(timezone.utc)
+                now = datetime.now(timezone.utc)
+                db_sess.context_json = {"context_started_at": now.timestamp()}
+                db_sess.updated_at = now
                 db.commit()
             if cached_session:
                 self.sessions[session_id] = self._default_session_dict(
@@ -373,6 +618,12 @@ class ConversationManager:
                 return None
             if db_sess.client_id != client_id:
                 return None
+
+            if self._db_session_is_expired(db_sess):
+                self._clear_expired_context(db, db_sess)
+                cached_session = self.sessions.get(session_id)
+                if cached_session and cached_session.get("client_id") == client_id:
+                    del self.sessions[session_id]
 
             msgs = db.query(ChatMessage).filter(ChatMessage.session_id == session_id).order_by(ChatMessage.id.asc()).all()
             ctx = db_sess.context_json if isinstance(db_sess.context_json, dict) else {}
@@ -518,6 +769,23 @@ class ConversationManager:
         self._persist_session_state(session)
         return profile
 
+    def clear_active_topic(self, session_id: str) -> None:
+        """Starts a fresh conversational topic without discarding session profile details."""
+        session = self.get_or_create_session(session_id)
+        session["current_topic"] = None
+        session["history"] = []
+        session["scheme_eligibility_inputs"] = {}
+        session["last_discussed_scheme"] = None
+        session["recommended_schemes"] = []
+        session["pending_question"] = None
+        session["pending_topic"] = None
+        session["pending_flow"] = None
+        session["student_search_query"] = None
+        session["previous_questions"] = []
+        session["last_intent"] = None
+        session["context_started_at"] = time.time()
+        self._persist_session_state(session)
+
     def set_discussed_scheme(self, session_id: str, scheme_data: Dict[str, Any], also_add_recommended: bool = True) -> None:
         """Saves the active scheme and records it in recommended_schemes history."""
         session = self.get_or_create_session(session_id)
@@ -601,25 +869,65 @@ class ConversationManager:
         """
         extracted = {}
         t_low = text.lower()
+        number_words = {
+            "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+            "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+            "ಒಂದು": 1, "ಎರಡು": 2, "ಮೂರು": 3, "ನಾಲ್ಕು": 4, "ಐದು": 5,
+            "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पाँच": 5,
+            "ஒன்று": 1, "இரண்டு": 2, "மூன்று": 3,
+        }
 
         # 1. Occupation Extraction (only when stated by the user; allows explicit switch)
         if re.search(r'\b((my|our)\s+(father|dad|mother|mom|parent|husband|wife|brother|sister).{0,20}(farmer|cultivator)|father is a farmer)\b', t_low) or any(w in t_low for w in ["ತಂದೆ ರೈತ", "पिता किसान", "தந்தை விவசாயி"]):
-            extracted["occupation"] = "farmer"
             extracted["beneficiary_relation"] = "family"
-        elif re.search(r'\b(i am (a )?farmer|i\'m (a )?farmer|farmer here|we are farmers|cultivator|peasant)\b', t_low) or any(w in t_low for w in ["ನಾನು ರೈತ", "ರೈತನಾಗಿ", "ರೈತನಾಗಿದ್ದೇನೆ", "ಕೃಷಿಕ", "मैं किसान", "मैं एक किसान", "நான் விவசாயி", "விவசாயியாக"]):
+        if re.search(
+            r"\b(?:i am|i'm|i work as)\s+(?:a\s+|an\s+)?"
+            r"(?:farmer|cultivator|agriculturist)\b|\bwe are farmers\b",
+            t_low,
+        ) or re.search(
+            r"\b(?:i am|i'm)\s+(?:currently\s+)?farming\b",
+            t_low,
+        ) or any(w in t_low for w in ["ನಾನು ರೈತ", "ರೈತನಾಗಿ", "ರೈತನಾಗಿದ್ದೇನೆ", "ನಾನು ಕೃಷಿಕ", "मैं किसान", "मैं एक किसान", "நான் விவசாயி"]):
             extracted["occupation"] = "farmer"
-        elif re.search(r'\b(i am (a )?student|i\'m (a )?student|studying in college|studying in school)\b', t_low) or any(w in t_low for w in ["ನಾನು ವಿದ್ಯಾರ್ಥಿ", "ವಿದ್ಯಾರ್ಥಿಯಾಗಿ", "ಓದುತ್ತಿದ್ದ", "मैं छात्र", "मैं विद्यार्थी", "நான் மாணவர்", "நான் மாணவன்"]):
+        elif re.search(
+            r"\b(?:i am|i'm)\s+(?:a\s+)?student\b|"
+            r"\b(?:i am|i'm)\s+(?:currently\s+)?studying\b",
+            t_low,
+        ) or any(w in t_low for w in ["ನಾನು ವಿದ್ಯಾರ್ಥಿ", "ವಿದ್ಯಾರ್ಥಿಯಾಗಿ", "ನಾನು ಓದುತ್ತಿದ್ದೇನೆ", "मैं छात्र", "मैं विद्यार्थी", "நான் மாணவர்", "நான் மாணவன்"]):
             extracted["occupation"] = "student"
-        elif "occupation" not in existing_profile:
-            if re.search(r'\b(farmer|agriculture|kheti)\b', t_low) or any(w in t_low for w in ["ರೈತ", "किसान", "விவசாயி"]):
-                # Only set occupation if user is asking for themselves ("for me" / "ನನಗೆ" / "मुझे" / "எனக்கு")
-                if any(w in t_low for w in ["i ", "my ", "me", "ನನಗೆ", "ನಾನು", "मुझे", "मैं", "எனக்கு", "நான்"]):
-                    extracted["occupation"] = "farmer"
-            elif re.search(r'\b(student)\b', t_low) or any(w in t_low for w in ["ವಿದ್ಯಾರ್ಥಿ", "छात्र", "विद्यार्थी", "மாணவர்"]):
-                if any(w in t_low for w in ["i ", "my ", "me", "ನನಗೆ", "ನಾನು", "मुझे", "मैं", "எனக்கு", "நான்"]):
-                    extracted["occupation"] = "student"
-            elif re.search(r'\b(artisan|weaver|craftsman|nekara|bunkar)\b', t_low) or any(w in t_low for w in ["ನೇಯ್ಗೆ", "ನೇಕಾರ", "बुनकर"]):
-                extracted["occupation"] = "artisan"
+        elif pending_question == "ASK_OCCUPATION":
+            occupation = re.sub(r"[\s.,!?]+", " ", t_low).strip()
+            occupations = {
+                "farmer": "farmer",
+                "cultivator": "farmer",
+                "agriculturist": "farmer",
+                "student": "student",
+                "worker": "worker",
+                "laborer": "worker",
+                "labourer": "worker",
+                "artisan": "artisan",
+                "weaver": "weaver",
+                "unemployed": "unemployed",
+                "homemaker": "homemaker",
+                "home maker": "homemaker",
+                "housewife": "homemaker",
+                "ರೈತ": "farmer",
+                "ವಿದ್ಯಾರ್ಥಿ": "student",
+                "ಕಾರ್ಮಿಕ": "worker",
+                "ಕಲಾವಿದ": "artisan",
+                "ನೇಕಾರ": "weaver",
+                "किसान": "farmer",
+                "छात्र": "student",
+                "मजदूर": "worker",
+                "कारीगर": "artisan",
+                "बुनकर": "weaver",
+                "விவசாயி": "farmer",
+                "மாணவர்": "student",
+                "தொழிலாளர்": "worker",
+                "நெசவாளர்": "weaver",
+            }
+            if occupation in occupations:
+                extracted["occupation"] = occupations[occupation]
 
         # 1b. City extraction for nearby services
         city_map = {
@@ -634,52 +942,140 @@ class ConversationManager:
                 extracted["city"] = canonical
                 break
 
-        # 2. State Extraction (allow explicit update if user states a new state)
-        state_map = {
-            "karnataka": "Karnataka", "ಕರ್ನಾಟಕ": "Karnataka", "ಕರ್ನಾಟಕದ": "Karnataka", "कर्नाटक": "Karnataka", "கர்நாடகா": "Karnataka",
-            "tamil nadu": "Tamil Nadu", "tamilnadu": "Tamil Nadu", "தமிழ்நாடு": "Tamil Nadu", "तमिलनाडु": "Tamil Nadu",
-            "uttar pradesh": "Uttar Pradesh", "उत्तर प्रदेश": "Uttar Pradesh",
-            "bihar": "Bihar", "बिहार": "Bihar",
-            "maharashtra": "Maharashtra", "महाराष्ट्र": "Maharashtra", "ಮಹಾರಾಷ್ಟ್ರ": "Maharashtra",
-            "kerala": "Kerala", "ಕೇರಳ": "Kerala", "केरल": "Kerala",
-            "andhra pradesh": "Andhra Pradesh", "andhra": "Andhra Pradesh", "ಆಂಧ್ರ": "Andhra Pradesh",
-            "telangana": "Telangana", "ತೆಲಂಗಾಣ": "Telangana",
-            "rajasthan": "Rajasthan", "राजस्थान": "Rajasthan",
-            "madhya pradesh": "Madhya Pradesh", "मध्य प्रदेश": "Madhya Pradesh",
-            "punjab": "Punjab", "पंजाब": "Punjab",
-            "gujarat": "Gujarat", "गुजरात": "Gujarat"
-        }
-        for pattern, canonical in state_map.items():
-            if re.search(r'\b' + re.escape(pattern) + r'\b', t_low) or (not pattern.isascii() and pattern in t_low):
-                extracted["state"] = canonical
-                break
-        if "state" not in extracted and pending_question == "ASK_STATE":
-            if re.search(r'\bup\b', t_low):
-                extracted["state"] = "Uttar Pradesh"
-            elif re.search(r'\bmp\b', t_low):
-                extracted["state"] = "Madhya Pradesh"
+        # State names are profile facts only in a direct answer or an explicit
+        # first-person location/study statement.
+        def find_state_at_start(value: str) -> Optional[str]:
+            for alias, canonical in sorted(
+                INDIAN_STATE_ALIASES.items(),
+                key=lambda item: len(item[0]),
+                reverse=True,
+            ):
+                if re.match(
+                    r"^\s*(?:(?:the\s+)?state\s+of\s+)?"
+                    + re.escape(alias)
+                    + r"(?!\w)",
+                    value,
+                    re.IGNORECASE,
+                ):
+                    return canonical
+            return None
+
+        direct_state_answer = re.sub(r"[\s.,!?]+", " ", t_low).strip()
+        if pending_question == "ASK_STATE":
+            state = INDIAN_STATE_ALIASES.get(direct_state_answer)
+            if state:
+                extracted["state"] = state
+
+        if "state" not in extracted:
+            state_context = re.search(
+                r"\b(?:i\s+(?:live|reside|study)\s+in|"
+                r"i\s+am\s+(?:living|residing|studying)\s+in|"
+                r"i\s+am\s+from|i'm\s+from|i\s+am\s+in|i'm\s+in|"
+                r"(?:my|our)\s+(?:family|household)\s+"
+                r"(?:live|lives|reside|resides|study|studies)\s+in|"
+                r"(?:my|our)\s+(?:family|household)\s+is\s+from|"
+                r"my\s+(?:home\s+)?state\s+is|"
+                r"we\s+(?:live|reside|study)\s+in|our\s+state\s+is)\s+",
+                t_low,
+            )
+            if state_context:
+                state_text = t_low[state_context.end():]
+                state = find_state_at_start(state_text)
+                if state:
+                    extracted["state"] = state
+
+        # 2b. Explicit age statements only; a bare number is accepted only when requested.
+        age_match = re.search(
+            r"\b(?:(?:i am|i'm)\s+(?:aged\s+)?|my age is\s*)(\d{1,3})"
+            r"\s*(?:years?|yrs?)?(?:\s+old)?\b",
+            t_low,
+        )
+        if not age_match:
+            age_match = re.search(
+                r"(?:ನನಗೆ|ನನ್ನ\s*ವಯಸ್ಸು)\s*(\d{1,3})\s*(?:ವರ್ಷ|ವಯಸ್ಸು)",
+                text,
+            ) or re.search(
+                r"(?:मेरी\s*उम्र|मैं)\s*(\d{1,3})\s*(?:साल|वर्ष)",
+                text,
+            ) or re.search(
+                r"(?:எனக்கு|என்\s*வயது)\s*(\d{1,3})\s*(?:வயது|ஆண்டு)",
+                text,
+            )
+        if age_match:
+            age = int(age_match.group(1))
+            if 0 <= age <= 120:
+                extracted["age"] = age
+        elif pending_question == "ASK_AGE":
+            age_match = re.fullmatch(r"\s*(\d{1,3})\s*", text)
+            if age_match and int(age_match.group(1)) <= 120:
+                extracted["age"] = int(age_match.group(1))
+
+        # A qualitative description is retained as stated, not converted to income.
+        if re.search(
+            r"\b(?:my|our)\s+(?:(?:family|household)(?:'s)?\s+)?"
+            r"income\s+(?:is\s+)?low\b",
+            t_low,
+        ):
+            extracted["income_level"] = "low"
+
+        child_match = re.search(
+            r"\b(?:i have|we have|my family has)\s+"
+            r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+            r"(?:children|kids)\b",
+            t_low,
+        )
+        if not child_match:
+            child_match = re.search(
+                r"(?:ನನಗೆ|ನಮ್ಮ\s*ಕುಟುಂಬದಲ್ಲಿ)\s*(\d{1,2}|ಒಂದು|ಎರಡು|ಮೂರು|ನಾಲ್ಕು|ಐದು)\s*(?:ಮಕ್ಕಳು|ಮಗು)",
+                text,
+            ) or re.search(
+                r"(?:मेरे|हमारे\s*परिवार\s*में)\s*(\d{1,2}|एक|दो|तीन|चार|पाँच)\s*बच्चे",
+                text,
+            ) or re.search(
+                r"(?:எனக்கு|எங்கள்\s*குடும்பத்தில்)\s*(\d{1,2}|ஒன்று|இரண்டு|மூன்று)\s*குழந்தைகள்",
+                text,
+            )
+        if child_match:
+            child_count = child_match.group(1)
+            extracted["children_count"] = (
+                int(child_count)
+                if child_count.isdigit()
+                else number_words.get(child_count)
+            )
 
         # 3. Land Ownership & Holding
         if ("has_land" not in existing_profile and "land_holding_hectares" not in existing_profile) or pending_question in ["ASK_LAND_OWNERSHIP", "ASK_LAND_AREA"]:
-            if re.search(r'\b(no land|landless|don\'t own|tenant|cultivate someone else|sharecropper)\b', t_low) or any(w in t_low for w in ["ಜಮೀನು ಇಲ್ಲ", "ಭೂಮಿ ಇಲ್ಲ", "भूमिहीन", "நிலம் இல்லை"]):
+            explicit_land_context = bool(re.search(
+                r"\b(?:i|we)\s+(?:own|have)\b|\bmy\s+(?:agricultural\s+)?land\b",
+                t_low,
+            )) or any(w in t_low for w in [
+                "ಸ್ವಂತ ಜಮೀನು", "ಜಮೀನಿದೆ", "खुद की जमीन", "நிலம் உள்ளது",
+            ])
+            if (
+                re.search(r'\b(no land|landless|don\'t own|tenant|cultivate someone else|sharecropper)\b', t_low)
+                or any(w in t_low for w in ["ಜಮೀನು ಇಲ್ಲ", "ಭೂಮಿ ಇಲ್ಲ", "भूमिहीन", "நிலம் இல்லை"])
+                or (
+                    pending_question == "ASK_LAND_OWNERSHIP"
+                    and any(w in t_low for w in ["no", "ಇಲ್ಲ", "नहीं", "இல்லை"])
+                )
+            ):
                 extracted["has_land"] = False
                 extracted["land_holding_hectares"] = 0.0
-            elif re.search(r'\b(own|owns|have land|my land|has land|farmer owning|agricultural land)\b', t_low) or any(w in t_low for w in ["ಸ್ವಂತ ಜಮೀನು", "ಜಮೀನಿದೆ", "ಹೌದು", "खुद की जमीन", "हाँ", "நிலம் உள்ளது", "ஆம்"]):
+            elif explicit_land_context or (
+                pending_question == "ASK_LAND_OWNERSHIP"
+                and any(w in t_low for w in ["yes", "ಹೌದು", "ಖಂಡಿತ", "हाँ", "ஆம்"])
+            ):
                 extracted["has_land"] = True
-
-            num_words = {
-                "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
-                "ಒಂದು": 1, "ಎರಡು": 2, "ಮೂರು": 3, "ನಾಲ್ಕು": 4, "ಐದು": 5,
-                "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पाँच": 5,
-                "ஒன்று": 1, "இரண்டு": 2, "மூன்று": 3
-            }
 
             match_acre = re.search(r'(\d+(?:\.\d+)?|\b(?:one|two|three|four|five|six|seven|eight|nine|ten)\b)\s*(?:acres?|ಎಕರೆ|एकड़|ஏக்கர்)', t_low)
             match_hec = re.search(r'(\d+(?:\.\d+)?)\s*(?:hectares?|ಹೆಕ್ಟೇರ್|हेक्टेयर|ஹெக்டேர்)', t_low)
+            if not explicit_land_context and pending_question not in ["ASK_LAND_OWNERSHIP", "ASK_LAND_AREA"]:
+                match_acre = None
+                match_hec = None
 
             if match_acre:
                 val_str = match_acre.group(1)
-                val = num_words.get(val_str)
+                val = number_words.get(val_str)
                 if val is None:
                     try:
                         val = float(val_str)
@@ -697,7 +1093,7 @@ class ConversationManager:
                 except ValueError:
                     pass
             elif pending_question in ["ASK_LAND_OWNERSHIP", "ASK_LAND_AREA"]:
-                for word, n in num_words.items():
+                for word, n in number_words.items():
                     if word in t_low:
                         extracted["has_land"] = True
                         extracted["land_holding_hectares"] = round(n * 0.4047, 2)
@@ -711,39 +1107,76 @@ class ConversationManager:
                         extracted["land_holding_hectares"] = round(d_val * 0.4047, 2)
                         extracted["land_acres"] = d_val
 
-        # 4. Income Extraction
-        if "income" not in existing_profile or pending_question in ["ASK_INCOME", "ASK_ANNUAL_INCOME"]:
-            lakh_match = re.search(r'(\d+(?:\.\d+)?)\s*(?:lakhs?|lac|l|ಲಕ್ಷ|लाख|லட்சம்)', t_low)
-            if lakh_match:
-                try:
-                    lakh_val = float(lakh_match.group(1))
-                    extracted["income"] = int(lakh_val * 100000)
-                except ValueError:
-                    pass
-            else:
-                digit_match = re.search(r'(?:₹|rs\.?|inr)?\s*(\d{1,3}(?:,\d{3})+|\d{4,8})', t_low)
-                if digit_match:
-                    num_str = re.sub(r'[^\d]', '', digit_match.group(1))
-                    try:
-                        inc_val = int(num_str)
-                        if inc_val >= 5000:
-                            extracted["income"] = inc_val
-                    except ValueError:
-                        pass
+        # 4. Income Extraction: use a value only when the citizen identifies it
+        # as their own/family income, or is answering a pending income question.
+        personal_income = PERSONAL_INCOME_PATTERN.search(t_low)
+        if personal_income:
+            income_text = t_low[personal_income.end():]
+        elif pending_question in ["ASK_INCOME", "ASK_ANNUAL_INCOME"]:
+            income_text = t_low
+        else:
+            income_text = ""
+
+        if income_text:
+            income_text = re.split(
+                r"[!?;\n]|\.(?=\s|$)",
+                income_text,
+                maxsplit=1,
+            )[0]
+            income_value = self._income_amount_value(income_text.strip())
+            if income_value is not None:
+                extracted["income"] = income_value
 
         # 5. Gender — only explicit first-person statements
-        if "gender" not in existing_profile:
-            if re.search(r'\b(i am (a )?female|i am (a )?woman|i am a girl|i\'m (a )?woman)\b', t_low) or any(w in t_low for w in ["ನಾನು ಮಹಿಳೆ", "ಮಹಿಳೆ", "ಸ್ತ್ರೀ", "मैं महिला", "महिला", "நான் பெண்", "பெண்"]):
+        if re.search(r'\b(i am (a )?female|i am (a )?woman|i am a girl|i\'m (a )?(?:woman|female)|i\'m a girl)\b', t_low) or any(w in text for w in ["ನಾನು ಮಹಿಳೆ", "ನಾನು ಸ್ತ್ರೀ", "मैं महिला", "நான் பெண்"]):
+            extracted["gender"] = "female"
+        elif re.search(r'\b(i am (a )?male|i am (a )?man|i am a boy|i\'m (a )?(?:man|male)|i\'m a boy)\b', t_low) or any(w in text for w in ["ನಾನು ಪುರುಷ", "मैं पुरुष", "நான் ஆண்"]):
+            extracted["gender"] = "male"
+
+        if pending_question == "ASK_GENDER":
+            gender_answer = re.sub(r"[\s.,!?]+", " ", t_low).strip()
+            if gender_answer in {"female", "woman", "girl", "ಹೆಣ್ಣು", "ಮಹಿಳೆ", "महिला", "பெண்"}:
                 extracted["gender"] = "female"
-            elif re.search(r'\b(i am (a )?male|i am (a )?man|i am a boy|i\'m (a )?man)\b', t_low) or any(w in t_low for w in ["ನಾನು ಪುರುಷ", "ಪುರುಷ", "मैं पुरुष", "पुरुष", "நான் ஆண்", "ஆண்"]):
+            elif gender_answer in {"male", "man", "boy", "ಪುರುಷ", "पुरुष", "ஆண்"}:
                 extracted["gender"] = "male"
 
-        # 5b. Social Category (SC/ST/OBC/General/EWS)
-        if re.search(r'\b(sc|st|obc|ews|general)\b', t_low):
-            for cat in ["sc", "st", "obc", "ews", "general"]:
-                if re.search(r'\b' + cat + r'\b', t_low):
-                    extracted["category"] = cat.upper() if cat != "general" else "General"
-                    break
+        if pending_question == "ASK_CROP":
+            crop_answer = re.sub(r"[\s.,!?]+", " ", t_low).strip()
+            if (
+                crop_answer in {"yes", "ಹೌದು", "हाँ", "ஆம்"}
+                or re.search(
+                    r"\b(?:my|our)\s+crop\b.*\b(?:is\s+)?(?:notified|listed)\b",
+                    crop_answer,
+                )
+            ):
+                if re.search(r"\b(?:not|isn't|is not)\s+(?:officially\s+)?(?:notified|listed)\b", crop_answer):
+                    extracted["has_notified_crop"] = False
+                else:
+                    extracted["has_notified_crop"] = True
+            elif crop_answer in {"no", "ಇಲ್ಲ", "नहीं", "இல்லை"}:
+                extracted["has_notified_crop"] = False
+
+        # 5b. Social category is recorded only as a self-description or a
+        # direct answer to a pending category question.
+        category_pattern = r"(sc|st|obc|ews|general)"
+        category_match = re.search(
+            r"\b(?:my|our)\s+(?:social\s+)?(?:category|caste)\s+(?:is\s+)?"
+            + category_pattern
+            + r"\b|\b(?:i am|i'm|i belong to|i come under)\s+(?:an?\s+)?"
+            + category_pattern
+            + r"\b",
+            t_low,
+        )
+        if not category_match and pending_question == "ASK_CATEGORY":
+            category_match = re.fullmatch(
+                r"\s*" + category_pattern + r"[\s.,!?]*",
+                t_low,
+            )
+        if category_match:
+            category = category_match.group(1) or category_match.group(2)
+            extracted["category"] = (
+                category.upper() if category != "general" else "General"
+            )
 
         # 5c. Head of family in ration card
         if pending_question == "ASK_HEAD_OF_FAMILY" or "head of family" in t_low:
@@ -761,17 +1194,42 @@ class ConversationManager:
             elif any(w in t_low for w in ["no", "ಇಲ್ಲ", "ಪಾವತಿಸಲ್ಲ", "ಅಲ್ಲ", "नहीं", "இல்லை"]):
                 extracted["is_taxpayer"] = False
 
-        # 6. Education / Course Extraction
-        if pending_question in ["ASK_COURSE", "ASK_EDUCATION"] or re.search(r'\b(degree|btech|be|bsc|bcom|ba|mbbs|diploma|iti|polytechnic|postgraduate|masters|higher\s*education)\b', t_low):
+        # 6. Education / Course Extraction: avoid treating scheme descriptions
+        # as facts about the citizen.
+        education_context = bool(re.search(
+            r"\b(?:i am|i'm)\s+(?:currently\s+)?"
+            r"(?:studying|enrolled|pursuing|taking)\b|"
+            r"\b(?:i study|i attend|my course is)\b|"
+            r"\b(?:i am|i'm)\s+(?:currently\s+)?in\s+"
+            r"(?:college|school|university)\b",
+            t_low,
+        )) or pending_question in ["ASK_COURSE", "ASK_EDUCATION"]
+        grade_match = re.search(
+            r"\b(?:class|grade|standard)\s*(10|11|12|ten|eleven|twelve)\b"
+            r"|\b(10th|11th|12th)\s*(?:class|grade|standard)?\b",
+            t_low,
+        ) if education_context else None
+        if grade_match:
+            raw_grade = grade_match.group(1) or grade_match.group(2)
+            grade = {"ten": "10", "eleven": "11", "twelve": "12"}.get(
+                raw_grade,
+                raw_grade.replace("th", ""),
+            )
+            extracted["education_status"] = ["school"]
+            extracted["education_level"] = f"class_{grade}"
+        elif education_context and re.search(r'\b(degree|btech|be|bsc|bcom|ba|mbbs|diploma|iti|polytechnic|postgraduate|masters|higher\s*education)\b', t_low):
             for c in ["btech", "be", "bsc", "bcom", "ba", "mbbs", "diploma", "iti", "polytechnic", "degree", "postgraduate", "masters"]:
                 if re.search(r'\b' + c + r'\b', t_low):
                     extracted["education_status"] = ["higher_education", "college"]
+                    extracted["education_level"] = "higher_education"
                     extracted["course"] = c.upper()
                     break
-        elif re.search(r'\b(college|university|higher\s+education)\b', t_low):
+        elif education_context and re.search(r'\b(college|university|higher\s+education)\b', t_low):
             extracted["education_status"] = ["higher_education", "college"]
-        elif re.search(r'\b(school|secondary\s+education)\b', t_low):
+            extracted["education_level"] = "college"
+        elif education_context and re.search(r'\b(school|secondary\s+education)\b', t_low):
             extracted["education_status"] = ["school"]
+            extracted["education_level"] = "school"
 
         return extracted
 

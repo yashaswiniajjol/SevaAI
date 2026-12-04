@@ -1,11 +1,14 @@
 import asyncio
 import hashlib
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 from fastapi import Request, Response
 from sqlalchemy.exc import OperationalError
 
+from database.models import ChatMessage
 from main import handle_database_error
 from pipeline.conversation_manager import ConversationManager
 from pipeline.pii_scrubber import PIIScrubber
@@ -18,6 +21,7 @@ class _FakeQuery:
     def __init__(self, result=None):
         self.result = result
         self.filters = []
+        self.delete_calls = 0
 
     def filter(self, *args, **kwargs):
         self.filters.append((args, kwargs))
@@ -27,6 +31,7 @@ class _FakeQuery:
         return self.result
 
     def delete(self):
+        self.delete_calls += 1
         return 0
 
 
@@ -35,6 +40,7 @@ class _FakeDatabase:
         self.query_result = _FakeQuery(result)
         self.queries = []
         self.commit_error = commit_error
+        self.rollback_calls = 0
 
     def query(self, *args, **kwargs):
         self.queries.append((args, kwargs))
@@ -51,7 +57,7 @@ class _FakeDatabase:
             raise RuntimeError(self.commit_error)
 
     def rollback(self):
-        pass
+        self.rollback_calls += 1
 
 
 class PrivacySecurityTests(unittest.TestCase):
@@ -264,6 +270,25 @@ class PrivacySecurityTests(unittest.TestCase):
         self.assertFalse(reset)
         self.assertEqual(manager.sessions[session_id]["client_id"], "owner-one")
 
+    def test_reset_rejects_durable_session_owned_by_another_client(self):
+        manager = ConversationManager()
+        db_session = SimpleNamespace(
+            id="sess_owned",
+            client_id="owner-one",
+            title="Private conversation",
+            context_json={"user_profile": {"age": 42}},
+            updated_at=None,
+        )
+        fake_db = _FakeDatabase(db_session)
+
+        with patch("pipeline.conversation_manager.SessionLocal", return_value=fake_db):
+            reset = manager.reset_session("sess_owned", client_id="owner-two")
+
+        self.assertFalse(reset)
+        self.assertEqual(fake_db.query_result.delete_calls, 0)
+        self.assertEqual(db_session.title, "Private conversation")
+        self.assertEqual(db_session.context_json, {"user_profile": {"age": 42}})
+
     def test_owner_can_reset_their_session(self):
         manager = ConversationManager()
         session_id = "sess_owned"
@@ -272,21 +297,221 @@ class PrivacySecurityTests(unittest.TestCase):
             client_id="owner-one",
             language="kn",
         )
+        manager.sessions[session_id]["user_profile"] = {"age": 35}
+        manager.sessions[session_id]["pending_question"] = "ASK_INCOME"
+        manager.sessions[session_id]["pending_flow"] = "ELIGIBILITY_FLOW"
+        manager.sessions[session_id]["history"] = [{"role": "user", "text": "old"}]
         db_session = SimpleNamespace(
             client_id="owner-one",
             title="Old title",
             context_json={"old": "context"},
             updated_at=None,
         )
+        fake_db = _FakeDatabase(db_session)
 
-        with patch("pipeline.conversation_manager.SessionLocal", return_value=_FakeDatabase(db_session)):
+        with patch("pipeline.conversation_manager.SessionLocal", return_value=fake_db):
             reset = manager.reset_session(session_id, client_id="owner-one")
 
         self.assertTrue(reset)
         self.assertEqual(manager.sessions[session_id]["client_id"], "owner-one")
         self.assertEqual(manager.sessions[session_id]["language"], "kn")
+        self.assertEqual(manager.sessions[session_id]["user_profile"], {})
+        self.assertIsNone(manager.sessions[session_id]["pending_question"])
+        self.assertIsNone(manager.sessions[session_id]["pending_flow"])
+        self.assertEqual(manager.sessions[session_id]["history"], [])
         self.assertEqual(db_session.title, "New Conversation")
-        self.assertEqual(db_session.context_json, {})
+        self.assertEqual(set(db_session.context_json), {"context_started_at"})
+        self.assertIn("context_started_at", db_session.context_json)
+        self.assertEqual(fake_db.query_result.delete_calls, 1)
+        self.assertIs(fake_db.queries[1][0][0], ChatMessage)
+        transcript_filter = fake_db.query_result.filters[1][0][0]
+        self.assertEqual(transcript_filter.left.key, "session_id")
+        self.assertEqual(transcript_filter.right.value, session_id)
+
+    def test_expired_session_clears_profile_without_deleting_transcript(self):
+        manager = ConversationManager(ttl_seconds=60)
+        db_session = SimpleNamespace(
+            id="sess_expired",
+            client_id="owner-one",
+            title="Old conversation",
+            language="en",
+            category="all",
+            context_json={
+                "user_profile": {"age": 40, "state": "Maharashtra"},
+                "last_discussed_scheme": {"scheme_name": "Old scheme"},
+            },
+            created_at=datetime.now(timezone.utc) - timedelta(hours=3),
+            updated_at=datetime.now(timezone.utc) - timedelta(hours=3),
+        )
+        fake_db = _FakeDatabase(db_session)
+
+        with patch("pipeline.conversation_manager.SessionLocal", return_value=fake_db):
+            session = manager._load_session_from_db(
+                "sess_expired",
+                client_id="owner-one",
+            )
+
+        self.assertEqual(session["user_profile"], {})
+        self.assertEqual(session["history"], [])
+        self.assertIsNone(session["last_discussed_scheme"])
+        self.assertNotIn("user_profile", db_session.context_json)
+        self.assertEqual(fake_db.query_result.delete_calls, 0)
+        self.assertEqual(len(fake_db.queries), 1)
+
+    def test_cache_expiry_clears_durable_context_before_evicting_session(self):
+        manager = ConversationManager(ttl_seconds=60)
+        session_id = "sess_cached_expired"
+        cached_session = manager._default_session_dict(
+            session_id,
+            client_id="owner-one",
+        )
+        cached_session["last_active"] = time.time() - 180
+        cached_session["user_profile"] = {"age": 40, "state": "Goa"}
+        manager.sessions[session_id] = cached_session
+
+        db_session = SimpleNamespace(
+            id=session_id,
+            client_id="owner-one",
+            title="Old conversation",
+            context_json={
+                "user_profile": {"age": 40, "state": "Goa"},
+                "pending_flow": "ELIGIBILITY_FLOW",
+            },
+            updated_at=datetime.now(timezone.utc) - timedelta(hours=3),
+        )
+        fake_db = _FakeDatabase(db_session)
+
+        with patch("pipeline.conversation_manager.SessionLocal", return_value=fake_db):
+            manager._cleanup_expired()
+
+        self.assertNotIn(session_id, manager.sessions)
+        self.assertNotIn("user_profile", db_session.context_json)
+        self.assertNotIn("pending_flow", db_session.context_json)
+        self.assertIn("context_started_at", db_session.context_json)
+        self.assertEqual(db_session.title, "New Conversation")
+        self.assertEqual(fake_db.query_result.delete_calls, 0)
+        self.assertEqual(len(fake_db.query_result.filters[0][0]), 2)
+
+    def test_cache_expiry_does_not_evict_when_durable_clear_fails(self):
+        manager = ConversationManager(ttl_seconds=60)
+        session_id = "sess_cached_expired"
+        cached_session = manager._default_session_dict(
+            session_id,
+            client_id="owner-one",
+        )
+        cached_session["last_active"] = time.time() - 180
+        manager.sessions[session_id] = cached_session
+        db_session = SimpleNamespace(
+            id=session_id,
+            client_id="owner-one",
+            title="Old conversation",
+            context_json={"user_profile": {"age": 40}},
+            updated_at=datetime.now(timezone.utc) - timedelta(hours=3),
+        )
+        fake_db = _FakeDatabase(db_session, commit_error="database unavailable")
+
+        with patch("pipeline.conversation_manager.SessionLocal", return_value=fake_db):
+            with self.assertRaises(RuntimeError):
+                manager._cleanup_expired()
+
+        self.assertIn(session_id, manager.sessions)
+        self.assertEqual(fake_db.rollback_calls, 1)
+        self.assertEqual(fake_db.query_result.delete_calls, 0)
+
+    def test_expired_history_hides_context_but_preserves_transcript(self):
+        manager = ConversationManager(ttl_seconds=60)
+        old_context = {
+            "user_profile": {"age": 40, "state": "Goa"},
+            "pending_question": "ASK_INCOME",
+            "last_discussed_scheme": {"scheme_name": "Old scheme"},
+        }
+        db_session = SimpleNamespace(
+            id="sess_history_expired",
+            client_id="owner-one",
+            title="Old conversation",
+            language="en",
+            category="all",
+            context_json=old_context.copy(),
+            created_at=datetime.now(timezone.utc) - timedelta(hours=3),
+            updated_at=datetime.now(timezone.utc) - timedelta(hours=3),
+        )
+        transcript = [
+            SimpleNamespace(
+                id=1,
+                client_message_id=None,
+                sender="user",
+                text="I live in Goa.",
+                language="en",
+                intent="PROFILE_UPDATE",
+                sources_json=[],
+                eligibility_json=None,
+                followup_suggestions_json=[],
+                retrieval_sufficient=True,
+                top_similarity=1.0,
+                generation_mode="local_template",
+                created_at=datetime.now(timezone.utc),
+            )
+        ]
+
+        class HistoryQuery:
+            def __init__(self, rows):
+                self.rows = rows
+                self.filters = []
+                self.ordering = ()
+
+            def filter(self, *conditions):
+                self.filters.extend(conditions)
+                return self
+
+            def first(self):
+                return self.rows[0] if self.rows else None
+
+            def order_by(self, *columns):
+                self.ordering = columns
+                return self
+
+            def all(self):
+                return self.rows
+
+        class HistoryDatabase:
+            def __init__(self):
+                self.rollback_calls = 0
+                self.delete_calls = 0
+
+            def query(self, model):
+                from database.models import ChatMessage, ChatSession
+
+                if model is ChatSession:
+                    return HistoryQuery([db_session])
+                if model is ChatMessage:
+                    return HistoryQuery(transcript)
+                raise AssertionError(f"Unexpected model: {model}")
+
+            def commit(self):
+                pass
+
+            def rollback(self):
+                self.rollback_calls += 1
+
+            def close(self):
+                pass
+
+        fake_db = HistoryDatabase()
+        with patch("pipeline.conversation_manager.SessionLocal", return_value=fake_db):
+            history = manager.get_session_history(
+                "sess_history_expired",
+                client_id="owner-one",
+            )
+
+        self.assertIsNotNone(history)
+        self.assertEqual(history["context"]["user_profile"], {})
+        self.assertIsNone(history["context"]["active_scheme"])
+        self.assertEqual(len(history["messages"]), 1)
+        self.assertEqual(history["messages"][0]["text"], "I live in Goa.")
+        self.assertNotIn("user_profile", db_session.context_json)
+        self.assertEqual(transcript[0].text, "I live in Goa.")
+        self.assertEqual(fake_db.rollback_calls, 0)
+        self.assertEqual(fake_db.delete_calls, 0)
 
 
 if __name__ == "__main__":

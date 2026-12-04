@@ -200,6 +200,7 @@ class IntentRecognizer:
     # Persona & Category Direct Inquiry Patterns
     STUDENT_INTRO_PATTERNS = [
         r'^(i am (a )?student|i\'m a student|student|studying in college|studying in school)[\s!.,?]*$',
+        r'^(?:i am|i\'m)\s+studying\s+(?:in\s+)?(?:college|school|university)[\s!.,?]*$',
         r'^(ನಾನು\s*(ಒಬ್ಬ\s*)?ವಿದ್ಯಾರ್ಥಿ|ವಿದ್ಯಾರ್ಥಿ)[\s!.,?]*$',
         r'^(मैं\s*(एक\s*)?छात्र\s*हूँ|मैं\s*छात्र\s*हूँ|छात्र|विद्यार्थी)[\s!.,?]*$',
         r'^(நான்\s*(ஒரு\s*)?மாணவன்|நான்\s*மாணவர்|மாணவர்)[\s!.,?]*$'
@@ -221,7 +222,7 @@ class IntentRecognizer:
     ]
 
     FARMER_INTRO_PATTERNS = [
-        r'\b((i am|i\'m|my\s+(father|dad|family|husband|brother|parent)\s+is)\s+(a\s+)?farmer|father is a farmer|farmer here|we are farmers|farming|agriculture)\b',
+        r'\b((i am|i\'m|my\s+(father|dad|family|husband|brother|parent)\s+is)\s+(a\s+)?farmer|father is a farmer|we are farmers)\b',
         r'(ನಾನು\s*(ಒಬ್ಬ\s*)?ರೈತ|ನನ್ನ\s*ತಂದೆ\s*ರೈತ|ತಂದೆ\s*ರೈತ|ತಂದೆ\s*ರೈತರು|ರೈತ\s*ಕುಟುಂಬ|ರೈತನಾಗಿದ್ದೇನೆ|ನಾನು\s*ಕೃಷಿಕ)',
         r'(मैं\s*(एक\s*)?किसान\s*हूँ|किसान\s*हूँ|हम\s*किसान\s*हैं|मेरे\s*पिता\s*किसान|पिता\s*किसान)',
         r'(நான்\s*(ஒரு\s*)?விவசாயி|விவசாயியாக\s*உள்ளேன்|என்\s*தந்தை\s*விவசாயி)'
@@ -319,6 +320,18 @@ class IntentRecognizer:
         r'(ಪ್ರಯೋಜನ|ಲಾಭ|ಎಷ್ಟು\s*ಹಣ|ಸಹಾಯಧನ|ಏನು\s*ಸಿಗುತ್ತದೆ)',
         r'(लाभ|फायदा|कितना\s*पैसा|क्या\s*मिलेगा)',
         r'(நன்மை|பயன்|எவ்வளவு\s*பணம்|என்ன\s*கிடைக்கும்)'
+    ]
+
+    PROFILE_UPDATE_PATTERNS = [
+        r"\b(?:i am|i'm|my age is)\s+\d{1,3}\s*(?:years?|yrs?)?(?:\s+old)?\b",
+        r"\b(?:i have|we have|my family has)\s+\d{1,2}\s+(?:children|kids)\b",
+        r"\b(?:i live in|i'm from|i am from|i reside in|i study in|"
+        r"i am studying in|my state is)\s+(?:[a-z][a-z ]{1,80})\b",
+        r"\b(?:my|our)\b.{0,30}\bincome\b.{0,20}"
+        r"(?:zero|nil|\d[\d,]*(?:\.\d+)?(?:\s*(?:lakhs?|lacs?|lac|lakh))?)\b",
+        r"\b(?:family|household)\s+income\s+(?:is\s+)?low\b",
+        r"\b(?:i am|i'm)\s+(?:a\s+)?(?:woman|female|man|male|girl|boy)\b",
+        r"\b(?:i am|i'm)\s+(?:currently\s+)?(?:in|at)\s+(?:college|school|university)\b",
     ]
 
     def detect_explicit_schemes(self, query: str) -> List[str]:
@@ -551,6 +564,20 @@ class IntentRecognizer:
             if re.search(pattern, text_lower, re.IGNORECASE) or re.search(pattern, text):
                 return "SCHEME_ENQUIRY", 0.85, {"explicit_schemes": explicit_schemes}
 
+        if any(
+            re.search(pattern, text_lower, re.IGNORECASE)
+            for pattern in self.PROFILE_UPDATE_PATTERNS
+        ) or any(
+            re.search(pattern, text)
+            for pattern in (
+                r"(?:ನನಗೆ|ನನ್ನ\s*ವಯಸ್ಸು)\s*\d{1,3}\s*(?:ವರ್ಷ|ವಯಸ್ಸು)",
+                r"(?:मेरी\s*उम्र|मैं)\s*\d{1,3}\s*(?:साल|वर्ष)",
+                r"(?:எனக்கு|என்\s*வயது)\s*\d{1,3}\s*(?:வயது|ஆண்டு)",
+                r"நான்\s*(?:பெண்|ஆண்)",
+            )
+        ):
+            return "PROFILE_UPDATE", 0.90, {}
+
         # 18. Short unclear query vs general conversation
         words = text.split()
         if len(words) == 1 and len(text) <= 3 and not re.search(r'\d', text):
@@ -578,10 +605,21 @@ class IntentRecognizer:
             return any(lt in t_low for lt in land_terms) or bool(re.search(r'\d+', t_low)) or len(words) <= 5
 
         elif pending_question in ["ASK_INCOME", "ASK_ANNUAL_INCOME"]:
-            return bool(re.search(r'\d+', t_low)) or any(w in t_low for w in ["lakh", "lakhs", "thousand", "rupees", "rs", "₹", "ಸಾಕಷ್ಟು", "ಕಡಿಮೆ", "कम", "ரூபாய்"])
+            return bool(re.search(r'\d+', t_low)) or any(w in t_low for w in ["lakh", "lakhs", "thousand", "rupees", "rs", "₹", "low", "zero", "nil", "ಸಾಕಷ್ಟು", "ಕಡಿಮೆ", "ಶೂನ್ಯ", "ಸೊನ್ನೆ", "शून्य", "பூஜ்ஜியம்", "பூஜ்யம்", "പൂജ്യം"])
+
+        elif pending_question == "ASK_AGE":
+            age_match = re.search(r"\b\d{1,3}\b", t_low)
+            return bool(age_match and int(age_match.group()) <= 120)
 
         elif pending_question in ["ASK_OCCUPATION"]:
-            occs = ["farmer", "student", "worker", "artisan", "unemployed", "homemaker", "weaver", "ರೈತ", "ವಿದ್ಯಾರ್ಥಿ", "ಕಾರ್ಮಿಕ", "किसान", "छात्र", "मजदूर", "விவசாயி", "மாணவர்"]
+            occs = [
+                "farmer", "cultivator", "student", "worker", "laborer",
+                "labourer", "artisan", "unemployed", "homemaker",
+                "home maker", "housewife", "weaver", "ರೈತ", "ವಿದ್ಯಾರ್ಥಿ",
+                "ಕಾರ್ಮಿಕ", "ಕಲಾವಿದ", "ನೇಕಾರ", "किसान", "छात्र", "मजदूर",
+                "कारीगर", "बुनकर", "விவசாயி", "மாணவர்", "தொழிலாளர்",
+                "நெசவாளர்",
+            ]
             return any(o in t_low for o in occs) or len(words) <= 4
 
         elif pending_question in ["ASK_COURSE", "ASK_EDUCATION"]:

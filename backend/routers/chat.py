@@ -133,6 +133,11 @@ def _student_context_is_related(
 ) -> bool:
     if intent == "GENERAL_CHAT":
         return False
+    if intent == "PROFILE_UPDATE" and pending_flow in {
+        "STUDENT_AWAITING_STATE",
+        "STUDENT_AWAITING_GOAL",
+    }:
+        return True
     mentions_student_assistance = bool(re.search(
         r"\b(?:student|scholarships?|fellowships?|stipends?|education|college|"
         r"university|school|loan|financial assistance|financial aid|subsidy)\b"
@@ -308,6 +313,97 @@ def _scheme_followup_context(scheme: Scheme) -> Dict[str, Any]:
     }
 
 
+def _is_personal_eligibility_question(query: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:am\s+i\s+eligible|do\s+i\s+qualify|can\s+i\s+apply|"
+            r"would\s+i\s+qualify|do\s+i\s+meet)\b",
+            query,
+            re.IGNORECASE,
+        )
+        or re.search(r"(?:ನಾನು.{0,20}ಅರ್ಹ|मैं.{0,20}पात्र|எனக்கு.{0,20}தகுதி)", query)
+    )
+
+
+def _eligibility_pending_question(result: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not result or result.get("status") != "UNKNOWN":
+        return None
+
+    missing = " ".join(result.get("missing_criteria") or []).casefold()
+    questions = (
+        ("age", "ASK_AGE"),
+        ("state", "ASK_STATE"),
+        ("education", "ASK_EDUCATION"),
+        ("category", "ASK_CATEGORY"),
+        ("gender", "ASK_GENDER"),
+        ("crop", "ASK_CROP"),
+        ("occupation", "ASK_OCCUPATION"),
+        ("land ownership", "ASK_LAND_OWNERSHIP"),
+        ("land holding area", "ASK_LAND_AREA"),
+        ("head of family", "ASK_HEAD_OF_FAMILY"),
+        ("income tax", "ASK_TAXPAYER"),
+        ("tax", "ASK_TAXPAYER"),
+        ("income", "ASK_INCOME"),
+    )
+    return next((question for term, question in questions if term in missing), None)
+
+
+def _eligibility_question_text(pending_q: str, user_lang: str) -> str:
+    question_key = {
+        "ASK_HEAD_OF_FAMILY": "eligibility_ask_family_head",
+    }.get(
+        pending_q,
+        pending_q.lower().replace("ask_", "eligibility_ask_"),
+    )
+    return conversational_templates.get_template(question_key, user_lang)
+
+
+def _eligibility_summary(
+    result: Dict[str, Any],
+    scheme: Dict[str, Any],
+    profile: Dict[str, Any],
+    user_lang: str,
+) -> str:
+    scheme_name = scheme.get("scheme_name") or scheme.get("name") or "this scheme"
+    status = result.get("status")
+    if status == "MATCHED":
+        return conversational_templates.get_template(
+            "eligibility_matched", user_lang
+        ).format(scheme=scheme_name)
+    if status == "NOT_MATCHED":
+        unmatched = result.get("unmatched_criteria") or []
+        rules = scheme.get("eligibility_rules") or {}
+        age = profile.get("age")
+        minimum_age = rules.get("min_age")
+        if (
+            len(unmatched) == 1
+            and "age limit" in unmatched[0].casefold()
+            and isinstance(age, (int, float))
+            and isinstance(minimum_age, (int, float))
+            and age < minimum_age
+        ):
+            return conversational_templates.get_template(
+                "eligibility_future_age", user_lang
+            ).format(age=minimum_age)
+        return conversational_templates.get_template(
+            "eligibility_not_matched", user_lang
+        ).format(scheme=scheme_name)
+
+    return conversational_templates.get_template("eligibility_unknown", user_lang)
+
+
+def _unknown_eligibility_answer(
+    result: Dict[str, Any],
+    user_lang: str,
+    pending_q: Optional[str] = None,
+) -> Tuple[str, Optional[str]]:
+    pending_q = pending_q or _eligibility_pending_question(result)
+    answer = conversational_templates.get_template("eligibility_unknown", user_lang)
+    if pending_q:
+        answer = f"{answer} {_eligibility_question_text(pending_q, user_lang)}"
+    return answer, pending_q
+
+
 def _build_resolved_followup(
     scheme: Scheme,
     db: Session,
@@ -318,9 +414,10 @@ def _build_resolved_followup(
     user_lang: str,
     translation_warnings: List[str],
     user_state: Optional[str],
-) -> Tuple[str, Optional[Dict[str, Any]], List[SourceCitation]]:
+) -> Tuple[str, Optional[Dict[str, Any]], List[SourceCitation], Optional[str]]:
     source = [_scheme_source_citation(scheme)]
     lower_query = query.casefold()
+    pending_q = None
 
     if re.search(r"\b(?:interest\s+)?subsid(?:y|ies)\b", lower_query):
         subsidy_chunks = db.query(SchemeChunk).filter(
@@ -365,7 +462,7 @@ def _build_resolved_followup(
             )
         if user_lang != "en":
             message = _translate_followup_text(message, user_lang, translation_warnings)
-        return message, None, source
+        return message, None, source, pending_q
 
     scheme_text = " ".join([
         scheme.name or "",
@@ -380,7 +477,7 @@ def _build_resolved_followup(
         )
         if user_lang != "en":
             message = _translate_followup_text(message, user_lang, translation_warnings)
-        return message, None, source
+        return message, None, source, pending_q
 
     query_type = {
         "DOCUMENT_ENQUIRY": "documents",
@@ -392,7 +489,7 @@ def _build_resolved_followup(
         answer = f"**{scheme.name}**\n\n{scheme.benefits}\n\nOfficial website: {scheme.official_source_url}"
         if user_lang != "en":
             answer = _translate_followup_text(answer, user_lang, translation_warnings)
-        return answer, None, source
+        return answer, None, source, pending_q
 
     answer = _render_scheme_followup(
         _scheme_followup_context(scheme),
@@ -403,40 +500,29 @@ def _build_resolved_followup(
     )
 
     eligibility_result = None
-    if intent == "ELIGIBILITY_ENQUIRY" and re.search(
-        r"\b(?:am\s+i\s+eligible|do\s+i\s+qualify|can\s+i\s+apply|would\s+i\s+qualify)\b",
-        lower_query,
-    ):
+    if intent == "ELIGIBILITY_ENQUIRY" and _is_personal_eligibility_question(query):
         eligibility_result = eligibility_engine.evaluate(
             profile,
             scheme.eligibility_rules or {},
         )
-        if eligibility_result.get("status") == "UNKNOWN":
-            missing = ", ".join(eligibility_result.get("missing_criteria", []))
-            summary = (
-                "I can’t determine your eligibility from the information provided."
-                + (f" Please provide: {missing}." if missing else "")
-            )
-        elif eligibility_result.get("status") == "MATCHED":
-            summary = (
-                "The information provided matches the available structured rules; "
-                "the responsible authority makes the final decision."
-            )
-        else:
-            summary = (
-                "The information provided does not match one or more available "
-                "structured rules; the responsible authority makes the final decision."
-            )
-        if user_lang != "en":
-            summary = _translate_followup_text(summary, user_lang, translation_warnings)
-        answer = f"{answer}\n\n{summary}"
+        pending_q = _eligibility_pending_question(eligibility_result)
+        summary = _eligibility_summary(
+            eligibility_result,
+            _scheme_followup_context(scheme),
+            profile,
+            user_lang,
+        )
+        if pending_q:
+            question = _eligibility_question_text(pending_q, user_lang)
+            summary = f"{summary} {question}"
+        answer = f"**{scheme.name}**\n\n{summary}"
         eligibility_result = _translate_eligibility_result(
             eligibility_result,
             user_lang,
             translation_warnings,
         )
 
-    return answer, eligibility_result, source
+    return answer, eligibility_result, source, pending_q
 
 
 def _is_school_level_education_query(query: str) -> bool:
@@ -512,19 +598,13 @@ def _safe_tts(answer: str, user_lang: str, enabled: bool = False) -> Optional[st
 
 def _reply_language(query: str, ui_lang: str, detected_lang: Optional[str] = None) -> str:
     """
-    UI language is default; native-script messages reply in that script language.
-    If a transliterated regional greeting is detected, reply in that language.
+    The selected UI language takes precedence over script detection.
     """
-    script_lang = intent_recognizer.detect_script_language(query)
-    if script_lang:
-        if script_lang == "hi" and ui_lang in {"hi", "mr"}:
-            return ui_lang
-        return script_lang
-    if ui_lang in translator.SUPPORTED_LANGUAGES and ui_lang != "en":
+    if ui_lang in translator.SUPPORTED_LANGUAGES:
         return ui_lang
     if detected_lang and detected_lang in translator.SUPPORTED_LANGUAGES:
         return detected_lang
-    return ui_lang or "en"
+    return "en"
 
 
 def _translate_followup_text(text: str, user_lang: str, warnings: List[str]) -> str:
@@ -662,8 +742,18 @@ def _fast_reply(
     generation_mode: str = "local_template",
     top_similarity: float = 1.0,
     eligibility_result: Optional[Dict[str, Any]] = None,
+    persist_turn: bool = True,
 ) -> ChatResponse:
     warnings = translation_warnings if translation_warnings is not None else []
+    if eligibility_result and eligibility_result.get("status") == "UNKNOWN":
+        answer, pending_q = _unknown_eligibility_answer(
+            eligibility_result,
+            user_lang,
+            pending_q,
+        )
+        if pending_q and not pending_flow:
+            pending_flow = "ELIGIBILITY_FLOW"
+
     if user_lang != "en" and user_lang not in conversational_templates.RESPONSES:
         answer_outcome = translator.translate_from_english_with_status(answer, user_lang)
         answer = answer_outcome.text
@@ -689,18 +779,19 @@ def _fast_reply(
         session["pending_flow"] = pending_flow
     elif pending_q is None:
         session["pending_flow"] = None
-    conversation_manager.record_turn(
-        session_id,
-        req.query.strip(),
-        answer,
-        intent=intent,
-        pending_q=pending_q,
-        retrieval_sufficient=retrieval_sufficient,
-        top_similarity=top_similarity,
-        generation_mode=generation_mode,
-        language=user_lang,
-        eligibility_result=eligibility_result,
-    )
+    if persist_turn:
+        conversation_manager.record_turn(
+            session_id,
+            req.query.strip(),
+            answer,
+            intent=intent,
+            pending_q=pending_q,
+            retrieval_sufficient=retrieval_sufficient,
+            top_similarity=top_similarity,
+            generation_mode=generation_mode,
+            language=user_lang,
+            eligibility_result=eligibility_result,
+        )
     return ChatResponse(
         answer=answer,
         reply=answer,
@@ -817,18 +908,71 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
     scrubbed_query, detected_pii = pii_scrubber.scrub(req.query)
     pii_found = any(v > 0 for v in detected_pii.values())
 
+    legacy_farmer_flow = session.get("pending_flow") in {
+        "FARMER_AWAITING_STATE",
+        "FARMER_AWAITING_LAND",
+    }
+    if legacy_farmer_flow:
+        # Older farmer flows set this automatically; require a fresh explicit statement.
+        session["user_profile"].pop("occupation", None)
+    if legacy_farmer_flow and intent_recognizer.is_information_seeking(scrubbed_query):
+        session["pending_flow"] = None
+        session["pending_question"] = None
+    elif legacy_farmer_flow and not session.get("pending_question"):
+        session["pending_question"] = (
+            "ASK_STATE"
+            if session.get("pending_flow") == "FARMER_AWAITING_STATE"
+            else "ASK_LAND_OWNERSHIP"
+        )
+
     # Merge explicitly provided user profile if any
     if req.user_profile:
         session["user_profile"].update(conversation_manager._sanitize_profile(req.user_profile))
 
     # Step 3: Extract any citizen details from the current utterance
+    ambiguous_income_answer = conversation_manager.income_answer_is_ambiguous(
+        scrubbed_query,
+        session.get("pending_question"),
+    )
     extracted_profile = conversation_manager.update_profile(session_id, scrubbed_query)
     current_profile = session.get("user_profile", {})
+    if ambiguous_income_answer:
+        clarification = conversational_templates.get_template(
+            "eligibility_income_clarification",
+            user_lang,
+        )
+        last_scheme = session.get("last_discussed_scheme") or {}
+        return _fast_reply(
+            req,
+            session_id,
+            user_lang,
+            clarification,
+            "CLARIFY",
+            detected_pii,
+            pii_found,
+            pending_q="ASK_INCOME",
+            pending_flow=session.get("pending_flow"),
+            sources=[_scheme_source_citation(last_scheme)] if last_scheme else [],
+            translation_warnings=[],
+        )
 
     # Step 4: Intent Recognition Layer
     intent, confidence, intent_meta = intent_recognizer.classify_intent(scrubbed_query, context=session)
     explicit_schemes = intent_meta.get("explicit_schemes", [])
+    if intent == "WOMEN_WELFARE_ENQUIRY" and not intent_recognizer.is_information_seeking(scrubbed_query):
+        intent = "PROFILE_UPDATE"
     pending_flow = session.get("pending_flow")
+    if (
+        pending_flow in {"STUDENT_AWAITING_STATE", "STUDENT_AWAITING_GOAL"}
+        and extracted_profile
+        and intent in {
+            "FOLLOW_UP_RESPONSE",
+            "PROFILE_UPDATE",
+            "WOMEN_WELFARE_ENQUIRY",
+        }
+        and not intent_recognizer.is_information_seeking(scrubbed_query)
+    ):
+        intent = "PROFILE_UPDATE"
     student_flow_active = pending_flow in {
         "STUDENT_AWAITING_STATE",
         "STUDENT_AWAITING_GOAL",
@@ -852,6 +996,27 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 scrubbed_query,
             )
             explicit_schemes = intent_meta.get("explicit_schemes", [])
+
+    if intent == "GENERAL_CHAT":
+        conversation_manager.clear_active_topic(session_id)
+        pending_flow = None
+    elif session.get("last_discussed_scheme") and intent in {
+        "SCHEME_ENQUIRY",
+        "SCHOLARSHIP_ENQUIRY",
+        "STUDENT_INTRO",
+        "FARMER_INTRO",
+        "WOMEN_WELFARE_ENQUIRY",
+        "HEALTH_SCHEME_ENQUIRY",
+    }:
+        current_scheme_name = (
+            session["last_discussed_scheme"].get("scheme_name") or ""
+        ).casefold()
+        if not current_scheme_name or not any(
+            canonical.casefold() in current_scheme_name
+            for canonical in explicit_schemes
+        ):
+            conversation_manager.clear_active_topic(session_id)
+            pending_flow = None
 
     max_schemes = (
         len(explicit_schemes)
@@ -907,12 +1072,14 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
         )
 
     elif intent == "RESET":
-        conversation_manager.reset_session(session_id, client_id=client_id)
+        if not conversation_manager.reset_session(session_id, client_id=client_id):
+            raise HTTPException(status_code=404, detail="Session not found.")
         return _fast_reply(
             req, session_id, user_lang,
             conversational_templates.get_template("reset", user_lang),
             "RESET", detected_pii, pii_found,
-            conversational_templates.get_followup_suggestions("greeting", user_lang)
+            conversational_templates.get_followup_suggestions("greeting", user_lang),
+            persist_turn=False,
         )
 
     # =========================================================================
@@ -1033,7 +1200,7 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 translation_warnings=translation_warnings,
             )
         if len(candidates) == 1:
-            answer, eligibility_result, sources = _build_resolved_followup(
+            answer, eligibility_result, sources, pending_q = _build_resolved_followup(
                 candidates[0],
                 db,
                 scrubbed_query,
@@ -1053,6 +1220,8 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 detected_pii,
                 pii_found,
                 conversational_templates.get_followup_suggestions("scheme_general", user_lang),
+                pending_q=pending_q,
+                pending_flow="ELIGIBILITY_FLOW" if pending_q else None,
                 sources=sources,
                 translation_warnings=translation_warnings,
                 eligibility_result=eligibility_result,
@@ -1094,16 +1263,6 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 translation_warnings=translation_warnings
             )
         elif intent == "ELIGIBILITY_ENQUIRY":
-            if "gruha lakshmi" in last_scheme.get("scheme_name", "").lower():
-                if current_profile.get("must_be_head_of_family") is None and current_profile.get("is_head_of_family") is None:
-                    return _fast_reply(
-                        req, session_id, user_lang,
-                        conversational_templates.get_template("women_ask_head_of_family", user_lang),
-                        "CLARIFY", detected_pii, pii_found,
-                        ["Yes, Head of Family", "No, not head"],
-                        pending_q="ASK_HEAD_OF_FAMILY", pending_flow="WOMEN_FLOW", pending_topic="Gruha Lakshmi",
-                        sources=[_scheme_source_citation(last_scheme)]
-                    )
             answer = _render_scheme_followup(
                 last_scheme,
                 "eligibility",
@@ -1112,36 +1271,28 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 user_state=current_profile.get("state"),
             )
             eligibility_result = None
-            if re.search(
-                r"\b(?:am\s+i\s+eligible|do\s+i\s+qualify|can\s+i\s+apply|would\s+i\s+qualify)\b",
-                scrubbed_query.casefold(),
-            ):
+            pending_q = None
+            if _is_personal_eligibility_question(scrubbed_query):
                 eligibility_result = eligibility_engine.evaluate(
                     current_profile,
                     last_scheme.get("eligibility_rules") or {},
                 )
-                if eligibility_result.get("status") == "UNKNOWN":
-                    missing = ", ".join(eligibility_result.get("missing_criteria", []))
-                    summary = "I can’t determine your eligibility from the information provided."
-                    if missing:
-                        summary += f" Please provide: {missing}."
-                elif eligibility_result.get("status") == "MATCHED":
+                pending_q = _eligibility_pending_question(eligibility_result)
+                summary = _eligibility_summary(
+                    eligibility_result,
+                    last_scheme,
+                    current_profile,
+                    user_lang,
+                )
+                if pending_q:
                     summary = (
-                        "The information provided matches the available structured rules; "
-                        "the responsible authority makes the final decision."
+                        f"{summary} "
+                        f"{_eligibility_question_text(pending_q, user_lang)}"
                     )
-                else:
-                    summary = (
-                        "The information provided does not match one or more available "
-                        "structured rules; the responsible authority makes the final decision."
-                    )
-                if user_lang != "en":
-                    summary = _translate_followup_text(
-                        summary,
-                        user_lang,
-                        translation_warnings,
-                    )
-                answer = f"{answer}\n\n{summary}"
+                answer = (
+                    f"**{last_scheme.get('scheme_name') or 'Government Scheme'}**\n\n"
+                    f"{summary}"
+                )
                 eligibility_result = _translate_eligibility_result(
                     eligibility_result,
                     user_lang,
@@ -1151,6 +1302,8 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
             return _fast_reply(
                 req, session_id, user_lang, answer, "ELIGIBILITY_ENQUIRY", detected_pii, pii_found,
                 conversational_templates.get_followup_suggestions("scheme_general", user_lang),
+                pending_q=pending_q,
+                pending_flow="ELIGIBILITY_FLOW" if pending_q else None,
                 sources=source_cite,
                 translation_warnings=translation_warnings,
                 eligibility_result=eligibility_result,
@@ -1164,13 +1317,16 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
     # -------------------------------------------------------------------------
     # Flow A: Women Welfare & Gruha Lakshmi Conversational Flow
     # -------------------------------------------------------------------------
-    if intent == "WOMEN_WELFARE_ENQUIRY" and not pending_flow:
-        session["user_profile"]["gender"] = "female"
-        st = current_profile.get("state") or "Karnataka"
-        session["user_profile"]["state"] = st
+    if (
+        intent == "WOMEN_WELFARE_ENQUIRY"
+        and not pending_flow
+        and "Gruha Lakshmi" in explicit_schemes
+        and current_profile.get("state") == "Karnataka"
+    ):
         s_gruha = db.query(Scheme).filter(
             Scheme.name.ilike("%Gruha Lakshmi%"),
-            Scheme.active_status.is_(True)
+            Scheme.active_status.is_(True),
+            Scheme.verification_status == "approved",
         ).first()
         if s_gruha:
             conversation_manager.set_discussed_scheme(session_id, {
@@ -1189,38 +1345,60 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 "last_verified_at": _format_source_verified_at(s_gruha.last_verified_at)
             })
             source_cite = [_scheme_source_citation(s_gruha)]
-        else:
-            source_cite = []
+            return _fast_reply(
+                req, session_id, user_lang,
+                conversational_templates.get_template("women_intro", user_lang),
+                "WOMEN_WELFARE_ENQUIRY", detected_pii, pii_found,
+                conversational_templates.get_followup_suggestions("women_intro", user_lang),
+                pending_q="CONFIRM_GRUHA_LAKSHMI", pending_flow="WOMEN_FLOW", pending_topic="Gruha Lakshmi",
+                sources=source_cite
+            )
 
-        return _fast_reply(
-            req, session_id, user_lang,
-            conversational_templates.get_template("women_intro", user_lang),
-            "WOMEN_WELFARE_ENQUIRY", detected_pii, pii_found,
-            conversational_templates.get_followup_suggestions("women_intro", user_lang),
-            pending_q="CONFIRM_GRUHA_LAKSHMI", pending_flow="WOMEN_FLOW", pending_topic="Gruha Lakshmi",
-            sources=source_cite
-        )
+    if pending_flow == "WOMEN_FLOW":
+        if current_profile.get("state") != "Karnataka":
+            session["pending_question"] = None
+            session["pending_flow"] = None
+            session["pending_topic"] = None
+            pending_flow = None
 
     if pending_flow == "WOMEN_FLOW":
         s_gruha = db.query(Scheme).filter(
             Scheme.name.ilike("%Gruha Lakshmi%"),
-            Scheme.active_status.is_(True)
+            Scheme.active_status.is_(True),
+            Scheme.verification_status == "approved",
         ).first()
-        source_cite = [_scheme_source_citation(
-            s_gruha if s_gruha else {
-                "scheme_name": "Karnataka Gruha Lakshmi Scheme",
-                "department": "Department of Women and Child Development",
-                "source_url": "https://sevasindhugs.karnataka.gov.in/",
-            }
-        )]
+        if not s_gruha:
+            return _fast_reply(
+                req,
+                session_id,
+                user_lang,
+                conversational_templates.get_template("abstain_unverified", user_lang),
+                "UNSUPPORTED",
+                detected_pii,
+                pii_found,
+            )
+        source_cite = [_scheme_source_citation(s_gruha)]
 
         # Step 1: User confirmed interest ("ಹೌದು", "yes", "tell me more")
         if session.get("pending_question") == "CONFIRM_GRUHA_LAKSHMI" and (
             intent == "AFFIRMATIVE" or intent == "FOLLOW_UP_RESPONSE" or any(w in scrubbed_query.lower() for w in ["yes", "ಹೌದು", "sari", "tell", "more", "ok", "haan", "aam"])
         ):
+            benefit_summary = (
+                f"**{s_gruha.name}**\n\n{s_gruha.benefits}\n\n"
+                "Would you like me to check the eligibility rules?"
+            ) if s_gruha else conversational_templates.get_template(
+                "abstain_unverified",
+                user_lang,
+            )
+            if user_lang != "en" and s_gruha:
+                benefit_summary = _translate_followup_text(
+                    benefit_summary,
+                    user_lang,
+                    translation_warnings,
+                )
             return _fast_reply(
                 req, session_id, user_lang,
-                conversational_templates.get_template("women_benefit_summary", user_lang),
+                benefit_summary,
                 "FOLLOW_UP_RESPONSE", detected_pii, pii_found,
                 conversational_templates.get_followup_suggestions("women_intro", user_lang),
                 pending_q="ASK_ELIGIBILITY_OR_PROCESS", pending_flow="WOMEN_FLOW", pending_topic="Gruha Lakshmi",
@@ -1256,176 +1434,160 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                     )
             elif intent == "NEGATIVE" or current_profile.get("must_be_head_of_family") is False:
                 session["user_profile"]["must_be_head_of_family"] = False
-                not_head_ans = {
-                    "kn": "ಗೃಹಲಕ್ಷ್ಮಿ ಯೋಜನೆಯ ನಿಯಮಗಳ ಪ್ರಕಾರ, ಪಡಿತರ ಚೀಟಿಯಲ್ಲಿ (BPL/APL/ಅಂತ್ಯೋದಯ) ಮಹಿಳೆ ಕುಟುಂಬದ ಮುಖ್ಯಸ್ಥೆಯಾಗಿ ನಮೂದಾಗಿದ್ದರೆ ಮಾತ್ರ ಈ ಆರ್ಥಿಕ ನೆರವನ್ನು ಪಡೆಯಲು ಅರ್ಹರಾಗಿರುತ್ತಾರೆ. ನಿಮ್ಮ ಪಡಿತರ ಚೀಟಿಯಲ್ಲಿ ಮುಖ್ಯಸ್ಥೆಯನ್ನು ತಿದ್ದುಪಡಿ ಮಾಡಲು ಬಯಸುವಿರಾ?",
-                    "en": "Under Gruha Lakshmi Scheme guidelines, only women officially listed as the head of the family on the ration card (BPL/APL/Antyodaya) are eligible for this monthly assistance.",
-                    "hi": "गृहलक्ष्मी योजना के दिशानिर्देशों के अनुसार, केवल राशन कार्ड में परिवार की महिला मुखिया के रूप में नामित महिलाएं ही इस सहायता के लिए पात्र हैं।",
-                    "ta": "கிரகலட்சுமி திட்டத்தின் வழிகாட்டுதலின்படி, ரேஷன் அட்டையில் குடும்பத் தலைவியாகப் பதிவு செய்யப்பட்ட பெண்கள் மட்டுமே இந்த உதவித்தொகையைப் பெறத் தகுதியுடையவர்கள்."
-                }.get(user_lang, "Under Gruha Lakshmi Scheme guidelines, only women listed as head of family on the ration card are eligible.")
+                session["user_profile"]["is_head_of_family"] = False
+                eligibility_result = eligibility_engine.evaluate(
+                    current_profile,
+                    (s_gruha.eligibility_rules or {}) if s_gruha else {},
+                )
+                pending_q = _eligibility_pending_question(eligibility_result)
+                not_head_ans = _eligibility_summary(
+                    eligibility_result,
+                    _scheme_followup_context(s_gruha) if s_gruha else {},
+                    current_profile,
+                    user_lang,
+                )
+                if pending_q:
+                    not_head_ans = (
+                        f"{not_head_ans} "
+                        f"{_eligibility_question_text(pending_q, user_lang)}"
+                    )
                 return _fast_reply(
                     req, session_id, user_lang, not_head_ans, "ELIGIBILITY_ENQUIRY", detected_pii, pii_found,
-                    ["Seva Sindhu Centers", "Check Ration Card"],
-                    pending_q=None, pending_flow=None, sources=source_cite
+                    conversational_templates.get_followup_suggestions("eligibility", user_lang),
+                    pending_q=pending_q,
+                    pending_flow="ELIGIBILITY_FLOW" if pending_q else None,
+                    sources=source_cite,
+                    eligibility_result=_translate_eligibility_result(
+                        eligibility_result,
+                        user_lang,
+                        translation_warnings,
+                    ),
                 )
 
         # Step 4: User answers ASK_TAXPAYER
         if session.get("pending_question") == "ASK_TAXPAYER":
-            session["pending_flow"] = None
-            session["pending_question"] = None
-            if intent == "NEGATIVE" or current_profile.get("is_taxpayer") is False:
-                session["user_profile"]["is_taxpayer"] = False
-                elig_ans = {
-                    "kn": (
-                        "**ಗೃಹಲಕ್ಷ್ಮಿ ಯೋಜನೆ – ಅರ್ಹತಾ ವಿವರ**\n\n"
-                        "ನೀವು ನೀಡಿದ ಮಾಹಿತಿಯ ಪ್ರಕಾರ, ನೀವು ಈ ಯೋಜನೆಗೆ **ಅರ್ಹರಾಗಿದ್ದೀರಿ**:\n"
-                        "• ಕುಟುಂಬದ ಮುಖ್ಯಸ್ಥೆ: ಹೌದು (ಪಡಿತರ ಚೀಟಿಯಲ್ಲಿ ನಮೂದಾಗಿದೆ)\n"
-                        "• ಆದಾಯ ತೆರಿಗೆ/GST ಪಾವತಿದಾರರಲ್ಲ\n\n"
-                        "**ಮುಖ್ಯ ಅರ್ಹತಾ ಅಂಶಗಳು:**\n"
-                        "- ಕರ್ನಾಟಕದ ಕಡ್ಡಾಯ ನಿವಾಸಿಯಾಗಿರಬೇಕು.\n"
-                        "- ಪಡಿತರ ಚೀಟಿಯಲ್ಲಿ (BPL/APL/ಅಂತ್ಯೋದಯ) ಮಹಿಳೆ ಕುಟುಂಬದ ಮುಖ್ಯಸ್ಥೆಯಾಗಿರಬೇಕು.\n"
-                        "- ಫಲಾನುಭವಿ ಅಥವಾ ಆಕೆಯ ಪತಿ ಆದಾಯ ತೆರಿಗೆ ಅಥವಾ ಜಿಎಸ್‌ಟಿ ಪಾವತಿದಾರರಾಗಿರಬಾರದು.\n\n"
-                        "*ಗಮನಿಸಿ: ಅಂತಿಮ ಅರ್ಹತೆ ಮತ್ತು ಮಂಜೂರಾತಿಯನ್ನು ಸಂಬಂಧಿತ ಸರ್ಕಾರಿ ಪ್ರಾಧಿಕಾರವೇ ಅಧಿಕೃತವಾಗಿ ನಿರ್ಧರಿಸುತ್ತದೆ.*\n\n"
-                        "ನಿಮಗೆ ಅರ್ಜಿ ಸಲ್ಲಿಸುವ ವಿಧಾನ ಅಥವಾ ಅಗತ್ಯವಿರುವ ದಾಖಲೆಗಳ ವಿವರ ತಿಳಿಸಬೇಕೇ?"
-                    ),
-                    "en": (
-                        "**Karnataka Gruha Lakshmi Scheme – Eligibility Result**\n\n"
-                        "Based on the details provided, you appear to be **ELIGIBLE**:\n"
-                        "• Head of family on ration card: Yes\n"
-                        "• Income tax / GST payer: No\n\n"
-                        "**Key Official Eligibility Criteria:**\n"
-                        "- Must be a permanent resident of Karnataka.\n"
-                        "- Must be officially registered as the female head of family on the BPL/APL/Antyodaya ration card.\n"
-                        "- Neither the woman nor her spouse can be an income tax payer or GST return filer.\n\n"
-                        "*Disclaimer: Final eligibility and benefit approval decisions are made solely by the relevant government authority.*\n\n"
-                        "Would you like guidance on the application process or required documents?"
-                    ),
-                    "hi": (
-                        "**गृहलक्ष्मी योजना – पात्रता परिणाम**\n\n"
-                        "आपके द्वारा दिए गए विवरण के आधार पर, आप **पात्र** हैं:\n"
-                        "• राशन कार्ड में परिवार की मुखिया: हाँ\n"
-                        "• आयकर/जीएसटी दाता नहीं हैं\n\n"
-                        "**प्रमुख आधिकारिक पात्रता मानदंड:**\n"
-                        "- कर्नाटक का स्थायी निवासी होना अनिवार्य है।\n"
-                        "- राशन कार्ड (BPL/APL/अंत्योदय) में महिला मुखिया के रूप में नामित होना आवश्यक है।\n"
-                        "- लाभार्थी या उनके पति आयकर दाता या जीएसटी रिटर्न दाखिल करने वाले नहीं होने चाहिए।\n\n"
-                        "*अस्वीकरण: अंतिम पात्रता और स्वीकृति का निर्णय संबंधित सरकारी प्राधिकरण द्वारा लिया जाता है।*\n\n"
-                        "क्या आप आवेदन प्रक्रिया या आवश्यक दस्तावेज़ जानना चाहते हैं?"
-                    ),
-                    "ta": (
-                        "**கிரகலட்சுமி திட்டம் – தகுதி முடிவு**\n\n"
-                        "நீங்கள் வழங்கிய விவரங்களின்படி, நீங்கள் **தகுதியுடையவர்**:\n"
-                        "• ரேஷன் அட்டையில் குடும்பத் தலைவி: ஆம்\n"
-                        "• வருமான வரி / ஜிஎஸ்டி செலுத்துபவர் இல்லை\n\n"
-                        "**முக்கிய அதிகாரப்பூர்வ தகுதி வரம்புகள்:**\n"
-                        "- கர்நாடகாவில் நிரந்தரமாக வசிப்பவராக இருக்க வேண்டும்.\n"
-                        "- ரேஷன் அட்டையில் குடும்பத்தின் பெண் தலைவியாக இருக்க வேண்டும்.\n"
-                        "- பயனாளியோ அல்லது அவரது கணவரோ வருமான வரி அல்லது ஜிஎஸ்டி செலுத்துபவராக இருக்கக்கூடாது.\n\n"
-                        "*பொறுப்புத்துறப்பு: இறுதி தகுதி மற்றும் ஒப்புதல் முடிவுகள் சம்பந்தப்பட்ட அரசு துறையால் மட்டுமே தீர்மானிக்கப்படும்.*\n\n"
-                        "விண்ணப்பிக்கும் முறை அல்லது தேவையான ஆவணங்களை அறிய விரும்புகிறீர்களா?"
-                    )
-                }.get(user_lang, "You appear eligible under Gruha Lakshmi scheme rules.")
-
-                return _fast_reply(
-                    req, session_id, user_lang, elig_ans, "ELIGIBILITY_ENQUIRY", detected_pii, pii_found,
-                    ["Required Documents", "Application Steps", "Nearby Seva Sindhu Centre"],
-                    pending_q="ASK_APPLICATION_OR_DOCS", pending_flow="WOMEN_FLOW", pending_topic="Gruha Lakshmi",
-                    sources=source_cite
+            eligibility_result = eligibility_engine.evaluate(
+                current_profile,
+                (s_gruha.eligibility_rules or {}) if s_gruha else {},
+            )
+            pending_q = _eligibility_pending_question(eligibility_result)
+            eligibility_answer = _eligibility_summary(
+                eligibility_result,
+                _scheme_followup_context(s_gruha) if s_gruha else {},
+                current_profile,
+                user_lang,
+            )
+            if pending_q:
+                eligibility_answer = (
+                    f"{eligibility_answer} "
+                    f"{_eligibility_question_text(pending_q, user_lang)}"
                 )
-            else:
-                session["user_profile"]["is_taxpayer"] = True
-                tax_disqual_ans = {
-                    "kn": (
-                        "**ಗೃಹಲಕ್ಷ್ಮಿ ಯೋಜನೆ – ಅರ್ಹತಾ ಪರಿಶೀಲನೆ**\n\n"
-                        "ಸರ್ಕಾರದ ಅಧಿಕೃತ ನಿಯಮಗಳ ಪ್ರಕಾರ, ಮಹಿಳೆ ಅಥವಾ ಆಕೆಯ ಪತಿ ಆದಾಯ ತೆರಿಗೆ (Income Tax) ಅಥವಾ GST ಪಾವತಿದಾರರಾಗಿದ್ದರೆ, ಈ ಯೋಜನೆಯ ಆರ್ಥಿಕ ನೆರವು ಲಭ್ಯವಿರುವುದಿಲ್ಲ.\n\n"
-                        "ನೀವು ಇತರ ಯಾವುದೇ ಸರ್ಕಾರಿ ಯೋಜನೆಗಳ ಬಗ್ಗೆ ತಿಳಿಯಲು ಬಯಸುವಿರಾ?"
-                    ),
-                    "en": (
-                        "**Karnataka Gruha Lakshmi Scheme – Eligibility Result**\n\n"
-                        "Under official government rules, families where the woman or her spouse is an income tax payer or GST return filer are excluded from the Gruha Lakshmi monthly assistance.\n\n"
-                        "Would you like to explore any other government schemes?"
-                    ),
-                    "hi": (
-                        "**गृहलक्ष्मी योजना – पात्रता जांच**\n\n"
-                        "आधिकारिक सरकारी नियमों के अनुसार, यदि महिला या उनके पति आयकर या जीएसटी दाता हैं, तो वे इस योजना के लिए पात्र नहीं हैं।\n\n"
-                        "क्या आप किसी अन्य सरकारी योजना के बारे में जानना चाहते हैं?"
-                    ),
-                    "ta": (
-                        "**கிரகலட்சுமி திட்டம் – தகுதி சரிபார்ப்பு**\n\n"
-                        "அரசு வழிகாட்டுதல்களின்படி, பெண்ணோ அல்லது அவரது கணவரோ வருமான வரி அல்லது ஜிஎஸ்டி செலுத்துபவராக இருந்தால், இந்த திட்டத்தின் கீழ் பயனடைய முடியாது.\n\n"
-                        "வேறு ஏதேனும் அரசு திட்டங்கள் குறித்து அறிய விரும்புகிறீர்களா?"
-                    )
-                }.get(user_lang, "Taxpayers are excluded from Gruha Lakshmi benefits.")
-                return _fast_reply(
-                    req, session_id, user_lang, tax_disqual_ans, "ELIGIBILITY_ENQUIRY", detected_pii, pii_found,
-                    conversational_templates.get_followup_suggestions("greeting", user_lang),
-                    pending_q=None, pending_flow=None, sources=source_cite
-                )
-
-    # -------------------------------------------------------------------------
-    # Flow B: Farmer Persona & Multi-turn Flow
-    # -------------------------------------------------------------------------
-    if intent == "FARMER_INTRO" or pending_flow in ["FARMER_AWAITING_STATE", "FARMER_AWAITING_LAND"]:
-        session["user_profile"]["occupation"] = "farmer"
-        st = current_profile.get("state")
-
-        # Step 1: State missing
-        if not st:
             return _fast_reply(
-                req, session_id, user_lang,
-                conversational_templates.get_template("farmer_ask_state", user_lang),
-                "FARMER_INTRO", detected_pii, pii_found,
-                ["Karnataka", "Tamil Nadu", "Maharashtra", "Uttar Pradesh"],
-                pending_q="ASK_STATE", pending_flow="FARMER_AWAITING_STATE"
+                req,
+                session_id,
+                user_lang,
+                eligibility_answer,
+                "ELIGIBILITY_ENQUIRY",
+                detected_pii,
+                pii_found,
+                conversational_templates.get_followup_suggestions("eligibility", user_lang),
+                pending_q=pending_q,
+                pending_flow="ELIGIBILITY_FLOW" if pending_q else None,
+                sources=source_cite,
+                eligibility_result=_translate_eligibility_result(
+                    eligibility_result,
+                    user_lang,
+                    translation_warnings,
+                ),
             )
 
-        # Step 2: State known, land ownership missing
-        has_land = current_profile.get("has_land")
-        land_hec = current_profile.get("land_holding_hectares")
-        if has_land is None and land_hec is None:
-            return _fast_reply(
-                req, session_id, user_lang,
-                conversational_templates.get_template("farmer_ask_land", user_lang),
-                "FARMER_INTRO" if intent == "FARMER_INTRO" else "FOLLOW_UP_RESPONSE", detected_pii, pii_found,
-                ["Yes, 2 acres", "Yes, 5 acres", "No land"],
-                pending_q="ASK_LAND_OWNERSHIP", pending_flow="FARMER_AWAITING_LAND"
-            )
-
-        # Step 3: Both state and land are known -> Retrieve PM-KISAN
+    if (
+        pending_flow in {"FARMER_AWAITING_STATE", "FARMER_AWAITING_LAND"}
+        and intent in {
+            "FOLLOW_UP_RESPONSE",
+            "PROFILE_UPDATE",
+            "AFFIRMATIVE",
+            "NEGATIVE",
+        }
+    ):
         session["pending_flow"] = None
         session["pending_question"] = None
-        s_pmkisan = db.query(Scheme).filter(
+        pending_flow = None
+        legacy_farmer_scheme = db.query(Scheme).filter(
             Scheme.name.ilike("%PM-KISAN%"),
-            Scheme.active_status.is_(True)
+            Scheme.active_status.is_(True),
+            Scheme.verification_status == "approved",
         ).first()
-        if s_pmkisan:
-            conversation_manager.set_discussed_scheme(session_id, {
-                "scheme_id": s_pmkisan.id,
-                "scheme_name": s_pmkisan.name,
-                "department": s_pmkisan.department,
-                "category": s_pmkisan.category,
-                "description": s_pmkisan.description,
-                "eligibility": s_pmkisan.eligibility,
-                "eligibility_rules": s_pmkisan.eligibility_rules,
-                "benefits": s_pmkisan.benefits,
-                "documents": s_pmkisan.documents,
-                "application_steps": s_pmkisan.application_steps,
-                "source_url": s_pmkisan.official_source_url,
-                "verification_status": s_pmkisan.verification_status,
-                "last_verified_at": _format_source_verified_at(s_pmkisan.last_verified_at)
-            })
-            source_cite = [_scheme_source_citation(s_pmkisan)]
-            farmer_intro_text = {
-                "en": f"Based on your profile as a farmer in {st} owning agricultural land, here is the verified government assistance scheme for you:\n\n**{s_pmkisan.name}**\n\n{s_pmkisan.description}\n\n**Benefits:**\n{s_pmkisan.benefits}\n\nOfficial Portal: {s_pmkisan.official_source_url}\n\nWould you like to check the required documents or the step-by-step application procedure?",
-                "kn": f"{st} ರಾಜ್ಯದ ಜಮೀನು ಹೊಂದಿರುವ ರೈತರಾಗಿ ನಿಮ್ಮ ವಿವರಗಳ ಆಧಾರದ ಮೇಲೆ, ನಿಮಗಾಗಿ ಲಭ್ಯವಿರುವ ಪರಿಶೀಲಿಸಿದ ಸರ್ಕಾರಿ ಯೋಜನೆ ಇಲ್ಲಿದೆ:\n\n**{s_pmkisan.name}**\n\n{s_pmkisan.description}\n\n**ಪ್ರಯೋಜನಗಳು:**\n{s_pmkisan.benefits}\n\nಅಧಿಕೃತ ಜಾಲತಾಣ: {s_pmkisan.official_source_url}\n\nನೀವು ಅಗತ್ಯ ದಾಖಲೆಗಳ ಪಟ್ಟಿ ಅಥವಾ ಅರ್ಜಿ ಸಲ್ಲಿಸುವ ವಿಧಾನವನ್ನು ತಿಳಿಯಲು ಬಯಸುವಿರಾ?",
-                "hi": f"{st} में कृषि भूमि रखने वाले किसान के रूप में आपके विवरण के आधार पर, आपके लिए सत्यापित सरकारी योजना यहाँ है:\n\n**{s_pmkisan.name}**\n\n{s_pmkisan.description}\n\n**लाभ:**\n{s_pmkisan.benefits}\n\nआधिकारिक पोर्टल: {s_pmkisan.official_source_url}\n\nक्या आप आवश्यक दस्तावेज़ या आवेदन प्रक्रिया जानना चाहते हैं?",
-                "ta": f"{st} மாநிலத்தில் விவசாய நிலம் வைத்துள்ள விவசாயியாக, உங்களுக்கான அங்கீகரிக்கப்பட்ட அரசு நலத்திட்டம் இதோ:\n\n**{s_pmkisan.name}**\n\n{s_pmkisan.description}\n\n**நன்மைகள்:**\n{s_pmkisan.benefits}\n\nஅதிகாரப்பூர்வ தளம்: {s_pmkisan.official_source_url}\n\nதேவையான ஆவணங்கள் அல்லது விண்ணப்பிக்கும் முறையை அறிய விரும்புகிறீர்களா?"
-            }.get(user_lang, f"**{s_pmkisan.name}**\n\n{s_pmkisan.description}\n\n**Benefits:**\n{s_pmkisan.benefits}")
-
+        if not legacy_farmer_scheme:
             return _fast_reply(
-                req, session_id, user_lang, farmer_intro_text, "SCHEME_ENQUIRY", detected_pii, pii_found,
-                conversational_templates.get_followup_suggestions("scheme_farmer", user_lang),
-                sources=source_cite
+                req,
+                session_id,
+                user_lang,
+                conversational_templates.get_template("abstain_unverified", user_lang),
+                "UNSUPPORTED",
+                detected_pii,
+                pii_found,
             )
+
+        legacy_scheme_context = _scheme_followup_context(legacy_farmer_scheme)
+        conversation_manager.set_discussed_scheme(
+            session_id,
+            legacy_scheme_context,
+        )
+        eligibility_result = eligibility_engine.evaluate(
+            current_profile,
+            legacy_farmer_scheme.eligibility_rules or {},
+        )
+        pending_q = _eligibility_pending_question(eligibility_result)
+        answer = _eligibility_summary(
+            eligibility_result,
+            legacy_scheme_context,
+            current_profile,
+            user_lang,
+        )
+        if pending_q:
+            answer = f"{answer} {_eligibility_question_text(pending_q, user_lang)}"
+        return _fast_reply(
+            req,
+            session_id,
+            user_lang,
+            answer,
+            "ELIGIBILITY_ENQUIRY",
+            detected_pii,
+            pii_found,
+            conversational_templates.get_followup_suggestions("eligibility", user_lang),
+            pending_q=pending_q,
+            pending_flow="ELIGIBILITY_FLOW" if pending_q else None,
+            sources=[_scheme_source_citation(legacy_farmer_scheme)],
+            translation_warnings=translation_warnings,
+            eligibility_result=_translate_eligibility_result(
+                eligibility_result,
+                user_lang,
+                translation_warnings,
+            ),
+        )
+    elif pending_flow in {"FARMER_AWAITING_STATE", "FARMER_AWAITING_LAND"}:
+        session["pending_flow"] = None
+        session["pending_question"] = None
+        pending_flow = None
+
+    if (
+        intent == "FARMER_INTRO"
+        and not intent_recognizer.is_information_seeking(scrubbed_query)
+    ):
+        return _fast_reply(
+            req,
+            session_id,
+            user_lang,
+            conversational_templates.get_template("farmer_intro", user_lang),
+            "FARMER_INTRO",
+            detected_pii,
+            pii_found,
+            conversational_templates.get_followup_suggestions("farmer_intro", user_lang),
+        )
+
+    if intent == "FARMER_INTRO":
+        intent = "SCHEME_ENQUIRY"
 
     student_query_for_rag = None
 
@@ -1503,6 +1665,20 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 pending_flow="STUDENT_AWAITING_STATE",
             )
 
+    if pending_flow == "STUDENT_AWAITING_GOAL":
+        return _fast_reply(
+            req,
+            session_id,
+            user_lang,
+            conversational_templates.get_template("student_intro", user_lang),
+            "STUDENT_INTRO",
+            detected_pii,
+            pii_found,
+            conversational_templates.get_followup_suggestions("student_intro", user_lang),
+            pending_q="ASK_EDUCATION_GOAL",
+            pending_flow="STUDENT_AWAITING_GOAL",
+        )
+
     # Student Flow Step 3: Use the actual request and explicit profile; never default a state.
     if pending_flow == "STUDENT_AWAITING_STATE":
         st = current_profile.get("state")
@@ -1560,10 +1736,15 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                     s_obj.eligibility_rules or {},
                 )
             else:
+                conversation_manager.set_discussed_scheme(
+                    session_id,
+                    top_chunk,
+                )
                 eligibility_result = eligibility_engine.evaluate(
                     current_profile,
                     top_chunk.get("eligibility_rules") or {},
                 )
+            pending_q = _eligibility_pending_question(eligibility_result)
             session["student_search_query"] = None
             answer_body = llm_engine.generate_response(
                 query=student_query_en,
@@ -1591,6 +1772,8 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 sources=source_cite,
                 translation_warnings=translation_warnings,
                 top_similarity=rag_res.get("top_similarity", 0.0),
+                pending_q=pending_q,
+                pending_flow="ELIGIBILITY_FLOW" if pending_q else None,
                 eligibility_result=eligibility_result,
             )
 
@@ -1640,6 +1823,84 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
             "NEARBY_SERVICE", detected_pii, pii_found, pending_topic=""
         )
 
+    if (
+        session.get("pending_flow") == "ELIGIBILITY_FLOW"
+        and session.get("last_discussed_scheme")
+        and intent in {
+            "FOLLOW_UP_RESPONSE",
+            "PROFILE_UPDATE",
+            "AFFIRMATIVE",
+            "NEGATIVE",
+        }
+    ):
+        active_scheme = session["last_discussed_scheme"]
+        eligibility_result = eligibility_engine.evaluate(
+            current_profile,
+            active_scheme.get("eligibility_rules") or {},
+        )
+        pending_q = _eligibility_pending_question(eligibility_result)
+        summary = _eligibility_summary(
+            eligibility_result,
+            active_scheme,
+            current_profile,
+            user_lang,
+        )
+        if pending_q:
+            summary = (
+                f"{summary} "
+                f"{_eligibility_question_text(pending_q, user_lang)}"
+            )
+        return _fast_reply(
+            req,
+            session_id,
+            user_lang,
+            summary,
+            "ELIGIBILITY_ENQUIRY",
+            detected_pii,
+            pii_found,
+            conversational_templates.get_followup_suggestions("eligibility", user_lang),
+            pending_q=pending_q,
+            pending_flow="ELIGIBILITY_FLOW" if pending_q else None,
+            sources=[_scheme_source_citation(active_scheme)],
+            eligibility_result=_translate_eligibility_result(
+                eligibility_result,
+                user_lang,
+                translation_warnings,
+            ),
+        )
+
+    if intent == "PROFILE_UPDATE":
+        return _fast_reply(
+            req,
+            session_id,
+            user_lang,
+            conversational_templates.get_template("profile_update_ack", user_lang),
+            "PROFILE_UPDATE",
+            detected_pii,
+            pii_found,
+            conversational_templates.get_followup_suggestions("greeting", user_lang),
+        )
+
+    if intent == "ALTERNATIVE_SCHEMES" and not session.get("last_discussed_scheme"):
+        clarification = (
+            "Which scheme would you like me to look for alternatives to?"
+        )
+        if user_lang != "en":
+            clarification = _translate_followup_text(
+                clarification,
+                user_lang,
+                translation_warnings,
+            )
+        return _fast_reply(
+            req,
+            session_id,
+            user_lang,
+            clarification,
+            "CLARIFY",
+            detected_pii,
+            pii_found,
+        )
+
     # Clear pending question if answered
     pending_question = session.get("pending_question")
     if pending_question:
@@ -1655,6 +1916,22 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
     stored_student_query = session.get("student_search_query")
     if stored_student_query and stored_student_query != scrubbed_query:
         query_for_rag = f"{stored_student_query} {scrubbed_query}"
+    excluded_scheme_ids = []
+    excluded_scheme_names = []
+    alternative_scheme = session.get("last_discussed_scheme")
+    if intent == "ALTERNATIVE_SCHEMES" and alternative_scheme:
+        scheme_name = alternative_scheme.get("scheme_name") or ""
+        if scheme_name:
+            query_for_rag = (
+                f"{query_for_rag} alternatives to {scheme_name}"
+            ).strip()
+            excluded_scheme_names.append(scheme_name)
+        if alternative_scheme.get("scheme_id") is not None:
+            excluded_scheme_ids.append(alternative_scheme["scheme_id"])
+        if alternative_scheme.get("category"):
+            query_for_rag = (
+                f"{query_for_rag} in {alternative_scheme['category']}"
+            ).strip()
     session["student_search_query"] = None
     if not stored_student_query and (
         intent == "FOLLOW_UP_RESPONSE" or len(scrubbed_query.split()) <= 4
@@ -1684,7 +1961,9 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
     # Determine category filter from query, profile, or parameter
     active_category = req.category
     if active_category == "all" or not active_category:
-        if intent == "WOMEN_WELFARE_ENQUIRY" or any(w in query_en.lower() for w in ["women", "woman", "female", "girl", "mother", "gruha lakshmi", "mahila"]):
+        if intent == "ALTERNATIVE_SCHEMES" and alternative_scheme:
+            active_category = alternative_scheme.get("category") or "all"
+        elif intent == "WOMEN_WELFARE_ENQUIRY" or any(w in query_en.lower() for w in ["women", "woman", "female", "girl", "mother", "gruha lakshmi", "mahila"]):
             active_category = "Women Welfare"
         elif intent == "HEALTH_SCHEME_ENQUIRY" or any(w in query_en.lower() for w in ["health", "hospital", "ayushman", "medical", "treatment", "aarogya", "swasthya"]):
             active_category = "Health"
@@ -1694,6 +1973,11 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
             active_category = "Agriculture"
 
     # Step 6: RAG Retrieval over verified approved government chunks
+    retrieval_options = {}
+    if excluded_scheme_ids:
+        retrieval_options["exclude_scheme_ids"] = excluded_scheme_ids
+    if excluded_scheme_names:
+        retrieval_options["exclude_scheme_names"] = excluded_scheme_names
     rag_res = rag_pipeline.retrieve(
         query=query_en,
         db=db,
@@ -1701,6 +1985,7 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
         threshold=CHAT_RETRIEVAL_THRESHOLD,
         user_profile=current_profile,
         max_schemes=max_schemes,
+        **retrieval_options,
     )
     is_sufficient = rag_res.get("is_sufficient", False)
     retrieved_chunks = rag_res.get("chunks", [])
@@ -1716,6 +2001,7 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 threshold=CHAT_RETRIEVAL_THRESHOLD,
                 user_profile=current_profile,
                 max_schemes=max_schemes,
+                **retrieval_options,
             )
             if rag_res_all.get("is_sufficient") and rag_res_all.get("chunks"):
                 is_sufficient = True
@@ -1809,6 +2095,7 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
             "category": top_chunk.get("category"),
             "description": top_chunk.get("description", ""),
             "eligibility": top_chunk.get("eligibility", ""),
+            "eligibility_rules": top_chunk.get("eligibility_rules") or {},
             "documents": top_chunk.get("documents", []),
             "application_steps": top_chunk.get("application_steps", ""),
             "source_url": top_chunk.get("source_url"),
@@ -1831,6 +2118,12 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
         conversation_history=session.get("history", []),
         eligibility_result=eligibility_result,
         target_language=user_lang,
+        intent=intent,
+        excluded_schemes=excluded_scheme_names,
+        is_alternative=intent == "ALTERNATIVE_SCHEMES",
+        is_simple=intent == "EXPLAIN_SIMPLY",
+        is_compare=intent == "COMPARE_SCHEMES",
+        is_benefits=intent == "BENEFITS_ENQUIRY",
         translation_warnings=translation_warnings
     )
 
@@ -1839,6 +2132,30 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
         llm_response=raw_answer,
         retrieved_context=retrieved_chunks
     )
+
+    if eligibility_result and eligibility_result.get("status") == "UNKNOWN":
+        pending_q = _eligibility_pending_question(eligibility_result)
+        translated_eligibility = _translate_eligibility_result(
+            eligibility_result,
+            user_lang,
+            translation_warnings,
+        )
+        return _fast_reply(
+            req,
+            session_id,
+            user_lang,
+            validated_answer,
+            intent,
+            detected_pii,
+            pii_found,
+            pending_q=pending_q,
+            pending_flow="ELIGIBILITY_FLOW" if pending_q else None,
+            sources=[_scheme_source_citation(top_chunk)],
+            translation_warnings=translation_warnings,
+            retrieval_sufficient=True,
+            top_similarity=top_similarity,
+            eligibility_result=translated_eligibility,
+        )
 
     # Validate that non-English requests actually contain the target language script
     # If the model fails or returns English, gracefully handle by generating directly via grounded native generator
