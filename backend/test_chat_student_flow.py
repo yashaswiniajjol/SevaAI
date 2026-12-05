@@ -215,6 +215,7 @@ class TestChatStudentFlow(unittest.TestCase):
 
     def test_natural_student_requests_enter_assistance_flow_without_assuming_eligibility(self):
         examples = [
+            "i am student which schemes apply",
             "I am a student. Which schemes can I apply for?",
             "I am studying in college. What scholarships are available?",
             "Can you help me find financial assistance for my education?",
@@ -237,8 +238,9 @@ class TestChatStudentFlow(unittest.TestCase):
         data = response.json()
         session = conversation_manager.sessions[data["session_id"]]
         self.assertEqual(data["intent"], "clarify")
-        self.assertIn("Which state", data["answer"])
-        self.assertEqual(session["pending_flow"], "STUDENT_AWAITING_STATE")
+        self.assertIn("school", data["answer"].casefold())
+        self.assertIn("college", data["answer"].casefold())
+        self.assertEqual(session["pending_flow"], "STUDENT_AWAITING_COURSE")
         self.assertEqual(session["user_profile"].get("occupation"), "student")
         self.assertIsNone(data["eligibility_result"])
         retrieve.assert_not_called()
@@ -533,7 +535,7 @@ class TestChatStudentFlow(unittest.TestCase):
         )
         self.assertNotIn("state", unrelated)
 
-    def test_women_scheme_search_does_not_assume_gender_or_karnataka(self):
+    def test_women_scheme_search_uses_only_explicitly_shared_profile_details(self):
         session_id = self._new_session()
         no_match = {
             "is_sufficient": False,
@@ -545,7 +547,7 @@ class TestChatStudentFlow(unittest.TestCase):
                 "/api/chat",
                 json={
                     "session_id": session_id,
-                    "message": "What schemes are available for women?",
+                    "message": "I live in Maharashtra. What schemes are available for women?",
                     "language": "en",
                 },
             )
@@ -553,9 +555,51 @@ class TestChatStudentFlow(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         search = retrieve.call_args_list[0].kwargs
         self.assertEqual(search["category"], "Women Welfare")
-        self.assertNotIn("state", search["user_profile"])
+        self.assertEqual(search["user_profile"]["state"], "Maharashtra")
         self.assertNotIn("gender", search["user_profile"])
         self.assertNotIn("Karnataka", search["query"])
+
+    def test_women_intro_asks_state_then_searches_with_the_answer(self):
+        session_id = self._new_session()
+        response = self.client.post(
+            "/api/chat",
+            json={
+                "session_id": session_id,
+                "message": "I am a woman.",
+                "language": "en",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["intent"], "clarify")
+        self.assertIn("which state", response.json()["answer"].casefold())
+        session = conversation_manager.sessions[session_id]
+        self.assertEqual(session["pending_flow"], "WOMEN_AWAITING_STATE")
+        self.assertEqual(session["user_profile"]["gender"], "female")
+        self.assertNotIn("state", session["user_profile"])
+
+        no_match = {
+            "is_sufficient": False,
+            "top_similarity": 0.0,
+            "chunks": [],
+        }
+        with patch.object(rag_pipeline, "retrieve", return_value=no_match) as retrieve:
+            response = self.client.post(
+                "/api/chat",
+                json={
+                    "session_id": session_id,
+                    "message": "Karnataka",
+                    "language": "en",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        search = retrieve.call_args_list[0].kwargs
+        self.assertEqual(search["category"], "Women Welfare")
+        self.assertIn("women schemes", search["query"].casefold())
+        self.assertIn("Karnataka", search["query"])
+        self.assertEqual(search["user_profile"]["state"], "Karnataka")
+        self.assertEqual(search["user_profile"]["gender"], "female")
 
     def test_farmer_benefit_query_uses_verified_agriculture_retrieval(self):
         farmer_scheme = make_scheme(
@@ -613,7 +657,11 @@ class TestChatStudentFlow(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["intent"], "farmer_intro")
-        self.assertIn("What would you like to know?", response.json()["answer"])
+        self.assertIn("crop insurance", response.json()["answer"].casefold())
+        self.assertIn(
+            "Crop insurance (PMFBY)",
+            response.json()["followup_suggestions"],
+        )
         profile = conversation_manager.sessions[session_id]["user_profile"]
         self.assertEqual(profile["occupation"], "farmer")
         self.assertNotIn("state", profile)
@@ -1506,6 +1554,21 @@ class TestChatStudentFlow(unittest.TestCase):
             conversation_manager.sessions[session_id]["student_search_query"],
             "Help me find a scholarship",
         )
+        response = self.client.post(
+            "/api/chat",
+            json={
+                "session_id": session_id,
+                "message": "I am studying in college",
+                "language": "en",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Which state", response.json()["answer"])
+        self.assertEqual(
+            conversation_manager.sessions[session_id]["pending_flow"],
+            "STUDENT_AWAITING_STATE",
+        )
+
         result = {
             "is_sufficient": True,
             "top_similarity": 0.82,
@@ -1529,6 +1592,7 @@ class TestChatStudentFlow(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         call = retrieve.call_args.kwargs
         self.assertIn("Help me find a scholarship", call["query"])
+        self.assertIn("I am studying in college", call["query"])
         self.assertIn("Maharashtra", call["query"])
         self.assertNotIn("Post-Matric Scholarship Scheme", call["query"])
         self.assertEqual(call["user_profile"]["state"], "Maharashtra")
@@ -1545,6 +1609,106 @@ class TestChatStudentFlow(unittest.TestCase):
         self.assertIn("scheme_ids=[6]", log_output.output[0])
         self.assertIn("abstained=False", log_output.output[0])
         self.assertNotIn("Help me find a scholarship", log_output.output[0])
+
+    def test_student_scheme_query_asks_course_when_state_is_known_and_resumes(self):
+        session_id = self._new_session()
+        response = self.client.post(
+            "/api/chat",
+            json={
+                "session_id": session_id,
+                "message": "I live in Delhi",
+                "language": "en",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        session = conversation_manager.sessions[session_id]
+        self.assertEqual(session["user_profile"]["state"], "Delhi")
+
+        with patch.object(rag_pipeline, "retrieve") as retrieve:
+            response = self.client.post(
+                "/api/chat",
+                json={
+                    "session_id": session_id,
+                    "message": "i am student which schemes apply",
+                    "language": "en",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["intent"], "clarify")
+        self.assertIn("school", response.json()["answer"].casefold())
+        self.assertEqual(session["pending_question"], "ASK_EDUCATION")
+        self.assertEqual(session["pending_flow"], "STUDENT_AWAITING_COURSE")
+        retrieve.assert_not_called()
+
+        result = {
+            "is_sufficient": True,
+            "top_similarity": 0.82,
+            "chunks": [make_chunk(self.post_matric, 66, "Eligibility")],
+        }
+        generated_answer = (
+            "These verified schemes may be relevant to your studies. "
+            "I need a few details to check eligibility."
+        )
+        with patch.object(
+            rag_pipeline,
+            "retrieve",
+            return_value=result,
+        ) as retrieve, patch.object(
+            llm_engine,
+            "generate_response",
+            return_value=generated_answer,
+        ), patch.object(
+            chat_router.answer_validator,
+            "validate",
+            return_value=(True, generated_answer, {}),
+        ):
+            response = self.client.post(
+                "/api/chat",
+                json={
+                    "session_id": session_id,
+                    "message": "class 12",
+                    "language": "en",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["retrieval_sufficient"])
+        self.assertEqual(
+            response.json()["eligibility_result"]["status"],
+            "UNKNOWN",
+        )
+        self.assertIn(
+            "Which social category",
+            response.json()["answer"],
+        )
+        self.assertEqual(
+            session["user_profile"]["education_status"],
+            ["school"],
+        )
+        self.assertEqual(
+            session["user_profile"]["education_level"],
+            "class_12",
+        )
+        self.assertIn(
+            "i am student which schemes apply class 12",
+            retrieve.call_args.kwargs["query"].casefold(),
+        )
+        self.assertEqual(
+            retrieve.call_args.kwargs["user_profile"]["state"],
+            "Delhi",
+        )
+
+    def test_puc_answer_to_student_course_question_is_saved(self):
+        extracted = conversation_manager.extract_profile_from_text(
+            "PUC",
+            {},
+            pending_question="ASK_EDUCATION",
+        )
+
+        self.assertEqual(extracted["education_status"], ["school"])
+        self.assertEqual(extracted["education_level"], "pu")
+        self.assertEqual(extracted["course"], "PUC")
 
     def test_unrelated_general_chat_clears_abandoned_student_search_context(self):
         response = self.client.post(

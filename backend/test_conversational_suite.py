@@ -46,6 +46,30 @@ client = TestClient(app)
 
 class TestSevaAIConversationalSuite(unittest.TestCase):
 
+    def test_general_and_grounded_prompts_support_contextual_followups(self):
+        instruction = "ask at most one focused follow-up question at a time"
+        self.assertIn(instruction, llm_engine.get_system_prompt("en").lower())
+
+        with patch.object(
+            llm_engine,
+            "_call_configured_llm",
+            return_value="I can help with that.",
+        ) as call_llm:
+            response = llm_engine.generate_general_response(
+                query="What should I do next?",
+                conversation_history=[
+                    {"role": "user", "text": "I am looking for a scholarship."},
+                    {"role": "assistant", "text": "What course are you studying?"},
+                ],
+                target_language="en",
+            )
+
+        self.assertEqual(response, "I can help with that.")
+        system_prompt, user_prompt = call_llm.call_args.args
+        self.assertIn(instruction, system_prompt.lower())
+        self.assertIn("I am looking for a scholarship.", user_prompt)
+        self.assertIn("What course are you studying?", user_prompt)
+
     # ---------------------------------------------------------
     # Case 1: "Hi" receives a friendly greeting
     # ---------------------------------------------------------

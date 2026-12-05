@@ -623,8 +623,18 @@ class IntentRecognizer:
             return any(o in t_low for o in occs) or len(words) <= 4
 
         elif pending_question in ["ASK_COURSE", "ASK_EDUCATION"]:
-            edu_terms = ["btech", "degree", "diploma", "bsc", "bcom", "ba", "mbbs", "engineering", "college", "school", "pu", "12th", "10th", "masters", "ವಿದ್ಯಾರ್ಥಿ", "ಕಾಲೇಜು", "कॉलेज", "इंजीनियरिंग"]
-            return any(e in t_low for e in edu_terms) or len(words) <= 5
+            edu_terms = [
+                "btech", "b.e", "degree", "diploma", "bsc", "bcom", "ba",
+                "mbbs", "bca", "mca", "mba", "msc", "mcom", "phd",
+                "engineering", "arts", "science", "commerce", "college",
+                "school", "pu", "puc", "pre-university", "intermediate",
+                "class", "grade", "standard", "10th", "11th", "12th",
+                "first year", "second year", "third year", "masters",
+                "ಪಿಯು", "ಪಿಯುಸಿ", "ತರಗತಿ", "ಕಾಲೇಜು", "ಶಾಲೆ",
+                "कक्षा", "पीयू", "पीयूसी", "11वीं", "12वीं", "कॉलेज",
+                "स्कूल", "டிப்ளமோ", "வகுப்பு", "கல்லூரி", "பள்ளி",
+            ]
+            return any(e in t_low for e in edu_terms)
 
         elif pending_question in ["ASK_HEAD_OF_FAMILY", "ASK_TAXPAYER", "CONFIRM_GRUHA_LAKSHMI", "CONFIRM_SCHEME", "ASK_ELIGIBILITY_OR_PROCESS"]:
             confirm_terms = ["yes", "no", "ok", "sure", "ಹೌದು", "ಇಲ್ಲ", "ಸರಿ", "ತಿಳಿಸಿ", "ಆಯ್ತು", "ಹೇಳಿ", "ಅರ್ಹತೆ", "ವಿಧಾನ", "ದಾಖಲೆ", "ಮುಖ್ಯಸ್ಥೆ", "ಹೆಡ್", "हाँ", "नहीं", "बताइए", "ஆம்", "இல்லை"]

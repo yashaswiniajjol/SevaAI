@@ -297,6 +297,7 @@ class ConversationManager:
             "pending_topic": None,
             "pending_flow": None,
             "student_search_query": None,
+            "guided_search_query": None,
             "previous_questions": [],
             "last_intent": None,
             "context_started_at": time.time(),
@@ -412,6 +413,7 @@ class ConversationManager:
             sess_dict["pending_topic"] = ctx.get("pending_topic")
             sess_dict["pending_flow"] = ctx.get("pending_flow")
             sess_dict["student_search_query"] = ctx.get("student_search_query")
+            sess_dict["guided_search_query"] = ctx.get("guided_search_query")
             sess_dict["previous_questions"] = ctx.get("previous_questions", [])
             sess_dict["last_intent"] = ctx.get("last_intent")
             sess_dict["context_started_at"] = context_started_at
@@ -439,6 +441,7 @@ class ConversationManager:
                 "pending_topic": session.get("pending_topic"),
                 "pending_flow": session.get("pending_flow"),
                 "student_search_query": session.get("student_search_query"),
+                "guided_search_query": session.get("guided_search_query"),
                 "previous_questions": session.get("previous_questions", [])[-20:],
                 "last_intent": session.get("last_intent"),
                 "context_started_at": session.get("context_started_at", time.time()),
@@ -781,6 +784,7 @@ class ConversationManager:
         session["pending_topic"] = None
         session["pending_flow"] = None
         session["student_search_query"] = None
+        session["guided_search_query"] = None
         session["previous_questions"] = []
         session["last_intent"] = None
         session["context_started_at"] = time.time()
@@ -1205,8 +1209,9 @@ class ConversationManager:
             t_low,
         )) or pending_question in ["ASK_COURSE", "ASK_EDUCATION"]
         grade_match = re.search(
-            r"\b(?:class|grade|standard)\s*(10|11|12|ten|eleven|twelve)\b"
-            r"|\b(10th|11th|12th)\s*(?:class|grade|standard)?\b",
+            r"\b(?:class|grade|standard)\s*(1[0-2]|[1-9]|ten|eleven|twelve)\b"
+            r"|\b(1[0-2]|[1-9])(?:st|nd|rd|th)\s*"
+            r"(?:class|grade|standard)?\b",
             t_low,
         ) if education_context else None
         if grade_match:
@@ -1217,6 +1222,13 @@ class ConversationManager:
             )
             extracted["education_status"] = ["school"]
             extracted["education_level"] = f"class_{grade}"
+        elif education_context and re.search(
+            r"\b(?:pu|puc|pre[\s-]?university|intermediate)\b",
+            t_low,
+        ):
+            extracted["education_status"] = ["school"]
+            extracted["education_level"] = "pu"
+            extracted["course"] = "PUC"
         elif education_context and re.search(r'\b(degree|btech|be|bsc|bcom|ba|mbbs|diploma|iti|polytechnic|postgraduate|masters|higher\s*education)\b', t_low):
             for c in ["btech", "be", "bsc", "bcom", "ba", "mbbs", "diploma", "iti", "polytechnic", "degree", "postgraduate", "masters"]:
                 if re.search(r'\b' + c + r'\b', t_low):

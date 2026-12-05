@@ -136,6 +136,7 @@ def _student_context_is_related(
     if intent == "PROFILE_UPDATE" and pending_flow in {
         "STUDENT_AWAITING_STATE",
         "STUDENT_AWAITING_GOAL",
+        "STUDENT_AWAITING_COURSE",
     }:
         return True
     mentions_student_assistance = bool(re.search(
@@ -153,6 +154,8 @@ def _student_context_is_related(
             return False
         if explicit_schemes and not mentions_student_assistance:
             return False
+        if pending_flow == "STUDENT_AWAITING_COURSE":
+            return True
         state = current_profile.get("state")
         if (
             pending_flow == "STUDENT_AWAITING_STATE"
@@ -162,7 +165,11 @@ def _student_context_is_related(
         ):
             return True
         return bool(
-            pending_flow in {"STUDENT_AWAITING_STATE", "STUDENT_AWAITING_GOAL"}
+            pending_flow in {
+                "STUDENT_AWAITING_STATE",
+                "STUDENT_AWAITING_GOAL",
+                "STUDENT_AWAITING_COURSE",
+            }
             and re.fullmatch(
                 r"(?:yes|yeah|sure|ok|okay|tell me more|more details|continue|go ahead)"
                 r"[\s!.,?]*",
@@ -177,7 +184,11 @@ def _student_context_is_related(
     if explicit_schemes:
         return False
     return (
-        pending_flow in {"STUDENT_AWAITING_STATE", "STUDENT_AWAITING_GOAL"}
+        pending_flow in {
+            "STUDENT_AWAITING_STATE",
+            "STUDENT_AWAITING_GOAL",
+            "STUDENT_AWAITING_COURSE",
+        }
         and intent in {
             "APPLICATION_PROCESS",
             "DOCUMENT_ENQUIRY",
@@ -960,10 +971,14 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
     intent, confidence, intent_meta = intent_recognizer.classify_intent(scrubbed_query, context=session)
     explicit_schemes = intent_meta.get("explicit_schemes", [])
     if intent == "WOMEN_WELFARE_ENQUIRY" and not intent_recognizer.is_information_seeking(scrubbed_query):
-        intent = "PROFILE_UPDATE"
+        intent = "WOMEN_INTRO"
     pending_flow = session.get("pending_flow")
     if (
-        pending_flow in {"STUDENT_AWAITING_STATE", "STUDENT_AWAITING_GOAL"}
+        pending_flow in {
+            "STUDENT_AWAITING_STATE",
+            "STUDENT_AWAITING_GOAL",
+            "STUDENT_AWAITING_COURSE",
+        }
         and extracted_profile
         and intent in {
             "FOLLOW_UP_RESPONSE",
@@ -976,6 +991,7 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
     student_flow_active = pending_flow in {
         "STUDENT_AWAITING_STATE",
         "STUDENT_AWAITING_GOAL",
+        "STUDENT_AWAITING_COURSE",
     }
     if (
         (student_flow_active or session.get("student_search_query"))
@@ -997,6 +1013,61 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
             )
             explicit_schemes = intent_meta.get("explicit_schemes", [])
 
+    pending_flow = session.get("pending_flow")
+    if pending_flow == "WOMEN_AWAITING_STATE":
+        if intent in {"FOLLOW_UP_RESPONSE", "PROFILE_UPDATE"}:
+            state = current_profile.get("state")
+            if not state:
+                return _fast_reply(
+                    req,
+                    session_id,
+                    user_lang,
+                    conversational_templates.get_template("women_ask_state", user_lang),
+                    "CLARIFY",
+                    detected_pii,
+                    pii_found,
+                    pending_q="ASK_STATE",
+                    pending_topic="women_schemes",
+                    pending_flow="WOMEN_AWAITING_STATE",
+                )
+            guided_query = session.get("guided_search_query") or "women schemes"
+            scrubbed_query = f"{guided_query} {state}".strip()
+            session["guided_search_query"] = None
+            session["pending_question"] = None
+            session["pending_topic"] = None
+            session["pending_flow"] = None
+            pending_flow = None
+            intent = "WOMEN_WELFARE_ENQUIRY"
+        else:
+            session["guided_search_query"] = None
+            session["pending_question"] = None
+            session["pending_topic"] = None
+            session["pending_flow"] = None
+            pending_flow = None
+
+    if intent == "WOMEN_INTRO":
+        intent = "WOMEN_WELFARE_ENQUIRY"
+        scrubbed_query = "women schemes"
+
+    if (
+        intent == "WOMEN_WELFARE_ENQUIRY"
+        and not explicit_schemes
+        and not current_profile.get("state")
+    ):
+        session["guided_search_query"] = scrubbed_query or "women schemes"
+        return _fast_reply(
+            req,
+            session_id,
+            user_lang,
+            conversational_templates.get_template("women_ask_state", user_lang),
+            "CLARIFY",
+            detected_pii,
+            pii_found,
+            pending_q="ASK_STATE",
+            pending_topic="women_schemes",
+            pending_flow="WOMEN_AWAITING_STATE",
+        )
+
     if intent == "GENERAL_CHAT":
         conversation_manager.clear_active_topic(session_id)
         pending_flow = None
@@ -1005,6 +1076,7 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
         "SCHOLARSHIP_ENQUIRY",
         "STUDENT_INTRO",
         "FARMER_INTRO",
+        "WOMEN_INTRO",
         "WOMEN_WELFARE_ENQUIRY",
         "HEALTH_SCHEME_ENQUIRY",
     }:
@@ -1591,40 +1663,137 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
 
     student_query_for_rag = None
 
-    # Student Flow Step 1: Route natural student-assistance requests into the state-aware flow.
-    if intent == "STUDENT_INTRO" and not pending_flow:
-        if intent_meta.get("student_assistance"):
-            if re.search(r"\b(?:i am|i'm)\s+(?:a\s+)?student\b|\bstudying\s+(?:in|at)\b", scrubbed_query.casefold()):
-                session["user_profile"]["occupation"] = "student"
-            session["student_search_query"] = scrubbed_query
-            session["user_profile"]["education_goal"] = "education_assistance"
-            if not current_profile.get("state"):
-                return _fast_reply(
-                    req,
-                    session_id,
-                    user_lang,
-                    conversational_templates.get_template("student_ask_state", user_lang),
-                    "CLARIFY",
-                    detected_pii,
-                    pii_found,
-                    conversational_templates.get_followup_suggestions("student_intro", user_lang),
-                    pending_q="ASK_STATE",
-                    pending_flow="STUDENT_AWAITING_STATE",
-                )
-        else:
-            session["user_profile"]["occupation"] = "student"
+    student_assistance_request = (
+        intent == "SCHOLARSHIP_ENQUIRY"
+        or (
+            intent == "STUDENT_INTRO"
+            and intent_meta.get("student_assistance")
+        )
+    )
+
+    if pending_flow == "STUDENT_AWAITING_COURSE":
+        has_education_context = any(
+            current_profile.get(key)
+            for key in ("education_status", "education_level", "course")
+        )
+        if not has_education_context:
             return _fast_reply(
                 req,
                 session_id,
                 user_lang,
-                conversational_templates.get_template("student_intro", user_lang),
-                "STUDENT_INTRO",
+                conversational_templates.get_template("student_ask_course", user_lang),
+                "CLARIFY",
+                detected_pii,
+                pii_found,
+                conversational_templates.get_followup_suggestions(
+                    "student_ask_course",
+                    user_lang,
+                ),
+                pending_q="ASK_EDUCATION",
+                pending_flow="STUDENT_AWAITING_COURSE",
+            )
+
+        session["pending_question"] = None
+        session["pending_flow"] = None
+        session["pending_topic"] = None
+        pending_flow = None
+
+        if not current_profile.get("state"):
+            stored_query = session.get("student_search_query") or ""
+            if scrubbed_query and scrubbed_query not in stored_query:
+                session["student_search_query"] = (
+                    f"{stored_query} {scrubbed_query}".strip()
+                )
+            return _fast_reply(
+                req,
+                session_id,
+                user_lang,
+                conversational_templates.get_template("student_ask_state", user_lang),
+                "CLARIFY",
+                detected_pii,
+                pii_found,
+                conversational_templates.get_followup_suggestions(
+                    "student_intro",
+                    user_lang,
+                ),
+                pending_q="ASK_STATE",
+                pending_flow="STUDENT_AWAITING_STATE",
+            )
+
+        intent = (
+            "SCHOLARSHIP_ENQUIRY"
+            if current_profile.get("education_goal") == "scholarship"
+            else "SCHEME_ENQUIRY"
+        )
+
+    # Student Flow Step 1: Gather the study level before searching for assistance.
+    if student_assistance_request and not pending_flow:
+        if re.search(
+            r"\b(?:i am|i'm)\s+(?:a\s+)?student\b|\bstudying\s+(?:in|at)\b",
+            scrubbed_query.casefold(),
+        ):
+            session["user_profile"]["occupation"] = "student"
+        session["student_search_query"] = scrubbed_query
+        lower_student_query = scrubbed_query.casefold()
+        session["user_profile"]["education_goal"] = (
+            "education_loan"
+            if "loan" in lower_student_query
+            else "scholarship"
+            if any(
+                word in lower_student_query
+                for word in ("scholarship", "fellowship", "stipend")
+            )
+            else "education_assistance"
+        )
+
+        has_education_context = any(
+            current_profile.get(key)
+            for key in ("education_status", "education_level", "course")
+        )
+        if not has_education_context:
+            return _fast_reply(
+                req,
+                session_id,
+                user_lang,
+                conversational_templates.get_template("student_ask_course", user_lang),
+                "CLARIFY",
+                detected_pii,
+                pii_found,
+                conversational_templates.get_followup_suggestions(
+                    "student_ask_course",
+                    user_lang,
+                ),
+                pending_q="ASK_EDUCATION",
+                pending_flow="STUDENT_AWAITING_COURSE",
+            )
+
+        if not current_profile.get("state"):
+            return _fast_reply(
+                req,
+                session_id,
+                user_lang,
+                conversational_templates.get_template("student_ask_state", user_lang),
+                "CLARIFY",
                 detected_pii,
                 pii_found,
                 conversational_templates.get_followup_suggestions("student_intro", user_lang),
-                pending_q="ASK_EDUCATION_GOAL",
-                pending_flow="STUDENT_AWAITING_GOAL",
+                pending_q="ASK_STATE",
+                pending_flow="STUDENT_AWAITING_STATE",
             )
+    elif intent == "STUDENT_INTRO" and not pending_flow:
+        session["user_profile"]["occupation"] = "student"
+        return _fast_reply(
+            req,
+            session_id,
+            user_lang,
+            conversational_templates.get_template("student_intro", user_lang),
+            "STUDENT_INTRO",
+            detected_pii,
+            pii_found,
+            conversational_templates.get_followup_suggestions("student_intro", user_lang),
+            pending_q="ASK_EDUCATION_GOAL",
+            pending_flow="STUDENT_AWAITING_GOAL",
+        )
 
     # Student Flow Step 2: Preserve the citizen's requested type of assistance.
     if (
@@ -1652,6 +1821,26 @@ async def process_chat(req: ChatRequest, request: Request, response: Response, d
                 or "fellowship" in scrubbed_query.casefold()
                 else "education_assistance"
             )
+            has_education_context = any(
+                current_profile.get(key)
+                for key in ("education_status", "education_level", "course")
+            )
+            if not has_education_context:
+                return _fast_reply(
+                    req,
+                    session_id,
+                    user_lang,
+                    conversational_templates.get_template("student_ask_course", user_lang),
+                    "CLARIFY",
+                    detected_pii,
+                    pii_found,
+                    conversational_templates.get_followup_suggestions(
+                        "student_ask_course",
+                        user_lang,
+                    ),
+                    pending_q="ASK_EDUCATION",
+                    pending_flow="STUDENT_AWAITING_COURSE",
+                )
             return _fast_reply(
                 req,
                 session_id,
