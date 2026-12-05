@@ -1,4 +1,5 @@
 
+import hashlib
 import os
 import re
 import numpy as np
@@ -166,7 +167,8 @@ class RAGPipeline:
         vocab_hash = [0.0] * 128
 
         for word in words:
-            idx = hash(word) % 128
+            digest = hashlib.sha256(word.encode("utf-8")).digest()
+            idx = int.from_bytes(digest[:8], "big") % len(vocab_hash)
             vocab_hash[idx] += 1.0
 
         norm = np.linalg.norm(vocab_hash)

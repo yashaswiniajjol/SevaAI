@@ -1,5 +1,9 @@
+import json
 import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
@@ -35,6 +39,29 @@ class FallbackRAGTests(unittest.TestCase):
             self.rag.compute_embedding(source_text),
             self.rag.compute_embedding("farmer student scheme document"),
         )
+
+    def test_fallback_embedding_is_stable_across_python_hash_seeds(self):
+        code = (
+            "import json; "
+            "from pipeline.rag import RAGPipeline; "
+            "print(json.dumps(RAGPipeline().compute_embedding("
+            "'Find schemes for farmers')))"
+        )
+        vectors = []
+
+        for hash_seed in ("1", "2"):
+            env = os.environ.copy()
+            env["RAG_USE_SENTENCE_TRANSFORMER"] = "false"
+            env["PYTHONHASHSEED"] = hash_seed
+            output = subprocess.check_output(
+                [sys.executable, "-c", code],
+                cwd=str(Path(__file__).resolve().parent),
+                env=env,
+                text=True,
+            )
+            vectors.append(json.loads(output.strip().splitlines()[-1]))
+
+        self.assertEqual(vectors[0], vectors[1])
 
     def _add_scheme(
         self,
