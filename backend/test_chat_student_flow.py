@@ -217,6 +217,7 @@ class TestChatStudentFlow(unittest.TestCase):
         examples = [
             "i am student which schemes apply",
             "I am a student. Which schemes can I apply for?",
+            "I am a student. Which schemes could help me?",
             "I am studying in college. What scholarships are available?",
             "Can you help me find financial assistance for my education?",
         ]

@@ -207,8 +207,8 @@ class IntentRecognizer:
     ]
 
     STUDENT_ASSISTANCE_PATTERNS = [
-        r'\b(?:i am|i\'m)\s+(?:a\s+)?student\b.*\b(?:scheme|scholarship|financial assistance|financial aid|education funding|apply)\b',
-        r'\b(?:i am|i\'m)\s+studying\s+(?:in|at)\s+(?:college|school|university)\b.*\b(?:scheme|scholarship|financial assistance|financial aid|available)\b',
+        r'\b(?:i am|i\'m)\s+(?:a\s+)?student\b.*\b(?:schemes?|scholarships?|financial assistance|financial aid|education funding|apply)\b',
+        r'\b(?:i am|i\'m)\s+studying\s+(?:in|at)\s+(?:college|school|university)\b.*\b(?:schemes?|scholarships?|financial assistance|financial aid|available)\b',
         r'\b(?:help|assist)\s+me\s+(?:to\s+)?find\b.*\b(?:scholarship|financial assistance|financial aid|education funding)\b',
         r'\bfinancial assistance\b.*\b(?:education|stud(?:y|ies))\b',
         r'\b(?:education|stud(?:y|ies))\b.*\bfinancial assistance\b',
