@@ -48,6 +48,13 @@ class RAGPipeline:
         "aavanangal": "documents",
     }
 
+    FALLBACK_TOKEN_NORMALIZATIONS = {
+        "farmers": "farmer",
+        "students": "student",
+        "schemes": "scheme",
+        "documents": "document",
+    }
+
     EXCLUSION_PHRASES = [
         r'\bapart\s+from\b',
         r'\bother\s+than\b',
@@ -155,7 +162,7 @@ class RAGPipeline:
             return emb.tolist()
 
         # Lightweight fallback for low-memory deployment.
-        words = text.lower().split()
+        words = self._fallback_tokens(text)
         vocab_hash = [0.0] * 128
 
         for word in words:
@@ -168,6 +175,14 @@ class RAGPipeline:
             vocab_hash = [x / norm for x in vocab_hash]
 
         return vocab_hash
+
+    @classmethod
+    def _fallback_tokens(cls, text: str) -> List[str]:
+        """Tokenizes fallback text and normalizes a small set of exact inflections."""
+        return [
+            cls.FALLBACK_TOKEN_NORMALIZATIONS.get(token, token)
+            for token in re.findall(r"\w+", (text or "").casefold())
+        ]
 
     def cosine_similarity(
         self,
@@ -417,10 +432,13 @@ class RAGPipeline:
             "from", "more"
         }
 
-        query_words = {
-            w.strip(".,!?:;()\"'")
-            for w in clean_query.split()
-        } - stop_words
+        if self.model is None:
+            query_words = set(self._fallback_tokens(clean_query)) - stop_words
+        else:
+            query_words = {
+                w.strip(".,!?:;()\"'")
+                for w in clean_query.split()
+            } - stop_words
 
         q_low = clean_query.lower()
 
@@ -477,10 +495,13 @@ class RAGPipeline:
                 f"{chunk.content}"
             ).lower()
 
-            chunk_words = {
-                w.strip(".,!?:;()\"'")
-                for w in searchable_text.split()
-            } - stop_words
+            if self.model is None:
+                chunk_words = set(self._fallback_tokens(searchable_text)) - stop_words
+            else:
+                chunk_words = {
+                    w.strip(".,!?:;()\"'")
+                    for w in searchable_text.split()
+                } - stop_words
 
             common = query_words.intersection(chunk_words)
 
