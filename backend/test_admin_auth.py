@@ -7,6 +7,9 @@ from unittest.mock import patch
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.testclient import TestClient
 from dotenv import dotenv_values
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 from starlette.requests import Request
 
 from routers.admin import (
@@ -17,7 +20,9 @@ from routers.admin import (
     logout_admin,
     router as admin_router,
     signup_admin,
+    update_admin_password,
 )
+from database.database import Base, get_db
 from services.admin_auth import (
     ADMIN_COOKIE_NAME,
     admin_signup_enabled,
@@ -73,6 +78,7 @@ class AdminAuthTests(unittest.TestCase):
         result = login_admin(
             type("Login", (), {"username": "owner", "password": "a-long-test-password"})(),
             response,
+            None,
         )
         cookie = response.headers["set-cookie"]
         session_cookie = cookie.split(";", 1)[0].split("=", 1)[1]
@@ -96,9 +102,59 @@ class AdminAuthTests(unittest.TestCase):
             login_admin(
                 type("Login", (), {"username": "owner", "password": "wrong"})(),
                 response,
+                None,
             )
         self.assertEqual(raised.exception.status_code, 401)
         self.assertNotIn("set-cookie", response.headers)
+
+    def test_password_change_persists_and_requires_current_password(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(bind=engine)
+        session_factory = sessionmaker(bind=engine)
+        db = session_factory()
+        self.addCleanup(engine.dispose)
+        self.addCleanup(db.close)
+
+        with self.assertRaises(HTTPException) as raised:
+            update_admin_password(
+                type(
+                    "PasswordChange",
+                    (),
+                    {
+                        "current_password": "wrong-current-password",
+                        "new_password": "new-strong-password",
+                    },
+                )(),
+                "owner",
+                db,
+            )
+        self.assertEqual(raised.exception.status_code, 401)
+
+        result = update_admin_password(
+            type(
+                "PasswordChange",
+                (),
+                {
+                    "current_password": "a-long-test-password",
+                    "new_password": "new-strong-password",
+                },
+            )(),
+            "owner",
+            db,
+        )
+        self.assertEqual(result, {"password_changed": True})
+        authenticate_admin("owner", "new-strong-password", db)
+        with self.assertRaises(HTTPException) as raised:
+            authenticate_admin("owner", "a-long-test-password", db)
+        self.assertEqual(raised.exception.status_code, 401)
+
+        restarted_session = session_factory()
+        self.addCleanup(restarted_session.close)
+        authenticate_admin("owner", "new-strong-password", restarted_session)
 
     def test_missing_auth_configuration_fails_closed(self):
         with patch.multiple(
@@ -217,6 +273,59 @@ class AdminAuthTests(unittest.TestCase):
         response = TestClient(app).get("/api/admin/schemes")
 
         self.assertEqual(response.status_code, 401)
+
+    def test_password_change_endpoint_requires_admin_session(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(bind=engine)
+        session_factory = sessionmaker(bind=engine)
+
+        def db_session():
+            db = session_factory()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app = FastAPI()
+        app.include_router(admin_router)
+        app.dependency_overrides[get_db] = db_session
+        client = TestClient(app)
+        self.addCleanup(engine.dispose)
+        self.addCleanup(client.close)
+
+        unauthenticated = client.post(
+            "/api/admin/auth/change-password",
+            json={
+                "current_password": "a-long-test-password",
+                "new_password": "new-strong-password",
+            },
+        )
+        self.assertEqual(unauthenticated.status_code, 401)
+
+        login = client.post(
+            "/api/admin/auth/login",
+            json={"username": "owner", "password": "a-long-test-password"},
+        )
+        self.assertEqual(login.status_code, 200)
+        change = client.post(
+            "/api/admin/auth/change-password",
+            json={
+                "current_password": "a-long-test-password",
+                "new_password": "new-strong-password",
+            },
+        )
+        self.assertEqual(change.status_code, 200)
+
+        client.post("/api/admin/auth/logout")
+        new_login = client.post(
+            "/api/admin/auth/login",
+            json={"username": "owner", "password": "new-strong-password"},
+        )
+        self.assertEqual(new_login.status_code, 200)
 
 
 if __name__ == "__main__":

@@ -78,7 +78,7 @@ The chat retrieval endpoint currently passes a similarity cutoff of `0.60`. The 
 | Nearby service centres | `frontend/src/pages/NearbyServices.jsx` | `GET /api/services/nearby` searches the `CivicCenter` table by location fields or coordinates; GPS results are ordered using Haversine distance. |
 | Interface language | Header and language selector | `POST /api/translations/interface` dynamically translates interface labels for Telugu, Malayalam, Marathi, or Punjabi when a bundled translation is unavailable. Scheme and response translation is handled in the backend translation pipeline. |
 | Speech output | Chat message controls | `POST /api/speech/tts` generates audio for supported text/language requests. |
-| Admin scheme/source management | `frontend/src/pages/Admin.jsx` | `/api/admin/*` handles sign-in, session checks, scheme edits, source ingestion, review/approval, activation/deactivation, and logout. Protected operations require the signed admin cookie. |
+| Admin scheme/source management | `frontend/src/pages/Admin.jsx` | `/api/admin/*` handles username/password sign-in, session checks, authenticated password changes, scheme edits, source ingestion, review/approval, activation/deactivation, and logout. Protected operations require the signed admin cookie. |
 
 ## Scheme data and RAG lifecycle
 
@@ -130,7 +130,7 @@ flowchart LR
 - `backend/pipeline/eligibility_engine.py`: deterministic rule evaluation.
 - `backend/pipeline/conversation_manager.py`: chat history, profile context, and discussed-scheme state.
 - `backend/services/location_service.py`: civic-centre lookup and distance calculation.
-- `backend/services/admin_auth.py`: admin cookie authentication and local first-signup behavior.
+- `backend/services/admin_auth.py`: admin cookie authentication, local-only initial signup, and persistent password changes using a salted PBKDF2 hash.
 - `backend/database/models.py`: SQLAlchemy table definitions.
 - The TTS service scrubs PII before sending text to its external speech provider. Database and provider error logs report exception classes, not exception messages or request text.
 
@@ -139,6 +139,6 @@ flowchart LR
 - The frontend API base can be set with `VITE_API_BASE_URL`. Development defaults to `http://localhost:8001/api`; production defaults to the same-origin `/api` path, which can be reverse-proxied to the backend.
 - The backend uses `DATABASE_URL`; its default is SQLite (`sqlite:///./sevaai.db`), relative to the backend process working directory.
 - General chat needs a working configured model (`LLM_PROVIDER`, `LLM_MODEL`, and the provider's credentials when required). Scheme/civic lookup remains a separate, database-grounded path.
-- Admin signup is restricted to local requests and should be enabled only temporarily for local initial setup. Public deployments should provision admin credentials through the deployment environment, leave signup disabled, and use HTTPS with Secure cookies.
+- Admin signup is restricted to local requests and should be enabled only temporarily for local initial setup. Public deployments should provision the initial admin credentials through the deployment environment and leave signup disabled. Authenticated password changes are stored in the `admin_credentials` database table as a salted PBKDF2 hash; HTTPS with Secure cookies is required.
 - Behind a TLS-terminating reverse proxy, set `SESSION_OWNER_COOKIE_SECURE=true` or forward the external HTTPS scheme through trusted proxy headers so the chat owner cookie is issued with `Secure`.
 - `FRONTEND_ORIGINS` must contain the exact deployed frontend origins when the frontend and backend use different origins. Do not use wildcard origins with credentialed CORS.

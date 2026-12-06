@@ -11,7 +11,7 @@ from pipeline.translator import translator
 
 router = APIRouter(prefix="/api/translations", tags=["Translations"])
 
-UI_TEXTS_SHA256 = "11694e92d178c298a1c1282e7f2d288c2d6b484606bc96a731fb99936d57f11d"
+UI_TEXTS_SHA256 = "035ec9efba88949607a66a71540317c6aed280e462304c434f62de7518329069"
 _interface_cache: Dict[str, Dict[str, str]] = {}
 _interface_warning_cache: Dict[str, List[str]] = {}
 

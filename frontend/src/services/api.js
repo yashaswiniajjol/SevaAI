@@ -67,6 +67,11 @@ export const loginAdmin = async (payload) => {
   return res.data;
 };
 
+export const changeAdminPassword = async (payload) => {
+  const res = await api.post('/admin/auth/change-password', payload);
+  return res.data;
+};
+
 export const fetchAdminSetup = async () => {
   const res = await api.get('/admin/auth/setup');
   return res.data;

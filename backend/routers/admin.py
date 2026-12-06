@@ -14,6 +14,7 @@ from pipeline.rag import rag_pipeline
 from services.admin_auth import (
     admin_signup_enabled,
     authenticate_admin,
+    change_admin_password,
     clear_admin_session,
     create_admin_session,
     register_admin,
@@ -59,6 +60,11 @@ class UpdateSchemeRequest(BaseModel):
 class AdminLoginRequest(BaseModel):
     username: str
     password: str
+
+
+class AdminPasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=12, max_length=256)
 
 
 class AdminSignupRequest(BaseModel):
@@ -143,10 +149,26 @@ def _is_local_signup_request(request: Request) -> bool:
 
 
 @router.post("/auth/login")
-def login_admin(req: AdminLoginRequest, response: Response):
-    authenticate_admin(req.username, req.password)
+def login_admin(
+    req: AdminLoginRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    authenticate_admin(req.username, req.password, db)
     create_admin_session(response, req.username)
     return {"authenticated": True}
+
+
+@router.post("/auth/change-password")
+def update_admin_password(
+    req: AdminPasswordChangeRequest,
+    _: str = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    if req.current_password == req.new_password:
+        raise HTTPException(status_code=422, detail="Choose a different password.")
+    change_admin_password(req.current_password, req.new_password, db)
+    return {"password_changed": True}
 
 
 @router.get("/auth/setup")

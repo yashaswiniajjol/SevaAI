@@ -6,6 +6,7 @@ import {
   fetchAdminSession,
   fetchAdminSetup,
   loginAdmin,
+  changeAdminPassword,
   signupAdmin,
   logoutAdmin,
   updateAdminScheme,
@@ -32,6 +33,11 @@ export default function Admin({ language }) {
   const [adminPassword, setAdminPassword] = useState('');
   const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
   const [adminLoginLoading, setAdminLoginLoading] = useState(false);
+  const [showPasswordChange, setShowPasswordChange] = useState(false);
+  const [currentAdminPassword, setCurrentAdminPassword] = useState('');
+  const [newAdminPassword, setNewAdminPassword] = useState('');
+  const [confirmNewAdminPassword, setConfirmNewAdminPassword] = useState('');
+  const [passwordChangeLoading, setPasswordChangeLoading] = useState(false);
   const [previewIngestion, setPreviewIngestion] = useState(null);
   const [editingScheme, setEditingScheme] = useState(null);
   const [savingScheme, setSavingScheme] = useState(false);
@@ -172,6 +178,37 @@ export default function Admin({ language }) {
     } catch (err) {
       console.error(err);
       setMessage(err.response?.data?.detail || text('adminSignOutFailed'));
+    }
+  };
+
+  const handleAdminPasswordChange = async (e) => {
+    e.preventDefault();
+    setMessage('');
+    if (newAdminPassword.length < 12) {
+      setMessage(text('adminPasswordMinimum'));
+      return;
+    }
+    if (newAdminPassword !== confirmNewAdminPassword) {
+      setMessage(text('adminSignUpMismatch'));
+      return;
+    }
+
+    setPasswordChangeLoading(true);
+    try {
+      await changeAdminPassword({
+        current_password: currentAdminPassword,
+        new_password: newAdminPassword
+      });
+      setCurrentAdminPassword('');
+      setNewAdminPassword('');
+      setConfirmNewAdminPassword('');
+      setShowPasswordChange(false);
+      setMessage(text('adminPasswordChanged'));
+    } catch (err) {
+      console.error(err);
+      setMessage(err.response?.data?.detail || text('adminPasswordChangeFailed'));
+    } finally {
+      setPasswordChangeLoading(false);
     }
   };
 
@@ -424,11 +461,76 @@ export default function Admin({ language }) {
       <>
       <div className="admin-session-bar">
         <span>{text('adminSessionActive')}</span>
+        <button
+          type="button"
+          className="btn-secondary"
+          onClick={() => {
+            setShowPasswordChange((visible) => !visible);
+            setCurrentAdminPassword('');
+            setNewAdminPassword('');
+            setConfirmNewAdminPassword('');
+            setMessage('');
+          }}
+        >
+          {text(showPasswordChange ? 'adminCancelPasswordChange' : 'adminChangePassword')}
+        </button>
         <button type="button" className="btn-secondary admin-sign-out-button" onClick={handleAdminLogout}>
           <LogOut size={16} aria-hidden="true" />
           {text('adminSignOut')}
         </button>
       </div>
+      {showPasswordChange && (
+        <div className="ingest-form-card admin-login-card">
+          <h3>{text('adminChangePassword')}</h3>
+          <form onSubmit={handleAdminPasswordChange} className="ingest-form">
+            <div className="form-group">
+              <label htmlFor="admin-current-password">{text('adminCurrentPassword')}</label>
+              <input
+                id="admin-current-password"
+                type="password"
+                value={currentAdminPassword}
+                onChange={(e) => setCurrentAdminPassword(e.target.value)}
+                autoComplete="current-password"
+                maxLength={256}
+                required
+                className="input-field"
+              />
+            </div>
+            <div className="form-group">
+              <label htmlFor="admin-new-password">{text('adminNewPassword')}</label>
+              <input
+                id="admin-new-password"
+                type="password"
+                value={newAdminPassword}
+                onChange={(e) => setNewAdminPassword(e.target.value)}
+                autoComplete="new-password"
+                minLength={12}
+                maxLength={256}
+                required
+                className="input-field"
+              />
+            </div>
+            <div className="form-group">
+              <label htmlFor="admin-confirm-new-password">{text('adminConfirmNewPassword')}</label>
+              <input
+                id="admin-confirm-new-password"
+                type="password"
+                value={confirmNewAdminPassword}
+                onChange={(e) => setConfirmNewAdminPassword(e.target.value)}
+                autoComplete="new-password"
+                minLength={12}
+                maxLength={256}
+                required
+                className="input-field"
+              />
+              <small>{text('adminPasswordMinimum')}</small>
+            </div>
+            <button type="submit" disabled={passwordChangeLoading} className="btn-primary">
+              {text(passwordChangeLoading ? 'adminSavingPassword' : 'adminSavePassword')}
+            </button>
+          </form>
+        </div>
+      )}
       <div className="admin-grid-layout">
         <div className="ingest-form-card">
           <h3>{t.adminHeader}</h3>

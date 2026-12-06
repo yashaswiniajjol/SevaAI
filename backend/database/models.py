@@ -62,6 +62,18 @@ class SourceIngestion(Base):
     last_verified_at = Column(DateTime, nullable=True)
     rejection_reason = Column(Text, nullable=True)
 
+class AdminCredential(Base):
+    __tablename__ = "admin_credentials"
+
+    id = Column(Integer, primary_key=True, default=1)
+    password_hash = Column(String(256), nullable=False)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
 class ChatSession(Base):
     __tablename__ = "chat_sessions"
 

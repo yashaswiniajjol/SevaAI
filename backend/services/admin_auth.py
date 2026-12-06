@@ -10,12 +10,48 @@ from typing import Optional
 
 from dotenv import set_key
 from fastapi import HTTPException, Request, Response, status
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from config import settings
+from database.models import AdminCredential
 
 ADMIN_COOKIE_NAME = "sevaai_admin_session"
 ADMIN_ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 _ADMIN_SIGNUP_LOCK = threading.Lock()
+_PASSWORD_HASH_ITERATIONS = 310_000
+
+
+def _hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        _PASSWORD_HASH_ITERATIONS,
+    )
+    return f"pbkdf2_sha256${_PASSWORD_HASH_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        algorithm, iterations_text, salt_hex, digest_hex = stored_hash.split("$", 3)
+        iterations = int(iterations_text)
+        if (
+            algorithm != "pbkdf2_sha256"
+            or not 100_000 <= iterations <= 2_000_000
+        ):
+            return False
+        expected_digest = bytes.fromhex(digest_hex)
+        actual_digest = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            bytes.fromhex(salt_hex),
+            iterations,
+        )
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(actual_digest, expected_digest)
 
 
 def _session_signature(username: str, expires_at: int) -> str:
@@ -106,7 +142,11 @@ def clear_admin_session(response: Response) -> None:
     )
 
 
-def authenticate_admin(username: str, password: str) -> None:
+def authenticate_admin(
+    username: str,
+    password: str,
+    db: Optional[Session] = None,
+) -> None:
     if not _configuration_ready():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -114,12 +154,41 @@ def authenticate_admin(username: str, password: str) -> None:
         )
 
     username_matches = hmac.compare_digest(username, settings.ADMIN_USERNAME)
-    password_matches = hmac.compare_digest(password, settings.ADMIN_PASSWORD)
+    credential = (
+        db.query(AdminCredential).filter(AdminCredential.id == 1).first()
+        if db is not None
+        else None
+    )
+    password_matches = (
+        _verify_password(password, credential.password_hash)
+        if credential is not None
+        else hmac.compare_digest(password, settings.ADMIN_PASSWORD)
+    )
     if not username_matches or not password_matches:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid admin credentials.",
         )
+
+
+def change_admin_password(
+    current_password: str,
+    new_password: str,
+    db: Session,
+) -> None:
+    authenticate_admin(settings.ADMIN_USERNAME, current_password, db)
+    credential = db.query(AdminCredential).filter(AdminCredential.id == 1).first()
+    if credential is None:
+        credential = AdminCredential(id=1, password_hash=_hash_password(new_password))
+        db.add(credential)
+    else:
+        credential.password_hash = _hash_password(new_password)
+
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise
 
 
 def require_admin(request: Request) -> str:

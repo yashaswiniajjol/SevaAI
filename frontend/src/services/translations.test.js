@@ -40,6 +40,25 @@ test('back and administrator sign-out labels are translated in supported static 
   }
 });
 
+test('administrator password-change labels are translated in supported static languages', () => {
+  for (const language of ['en', 'kn', 'hi', 'ta']) {
+    const translation = UI_TRANSLATIONS[language];
+    for (const key of [
+      'adminChangePassword',
+      'adminCancelPasswordChange',
+      'adminCurrentPassword',
+      'adminNewPassword',
+      'adminConfirmNewPassword',
+      'adminSavePassword',
+      'adminSavingPassword',
+      'adminPasswordChanged',
+      'adminPasswordChangeFailed',
+    ]) {
+      assert.ok(translation[key], `${key} missing for ${language}`);
+    }
+  }
+});
+
 test('backend interface translation fingerprint matches the English UI dictionary', () => {
   const source = readFileSync(
     new URL('../../../backend/routers/translations.py', import.meta.url),
